@@ -1,6 +1,6 @@
 //! Tests for IR types.
 
-use bitcoin::secp256k1::SecretKey;
+use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use rand::{Rng, RngExt};
@@ -1662,6 +1662,57 @@ fn generated_channel_announcement_program_structure() {
         create < broadcast && broadcast < mine && mine < lookup,
         "expected Create < Broadcast < Mine < Lookup, got {create} {broadcast} {mine} {lookup}",
     );
+}
+
+#[test]
+fn generated_channel_announcement_orders_node_ids() {
+    let secp = Secp256k1::new();
+    for seed in 0..100 {
+        let program = generate_channel_announcement_program(seed);
+        let build_idx = find_operation!(program, Operation::BuildChannelAnnouncement);
+        let build = &program.instructions[build_idx];
+        let [node_id_1, node_id_2] = [build.inputs[3], build.inputs[4]].map(|index| {
+            let Operation::LoadPrivateKey(bytes) = program.instructions[index].operation else {
+                panic!("expected LoadPrivateKey");
+            };
+            SecretKey::from_slice(&bytes)
+                .unwrap()
+                .public_key(&secp)
+                .serialize()
+        });
+        assert!(
+            node_id_1 < node_id_2,
+            "seed {seed}: node ids must be sorted"
+        );
+    }
+}
+
+#[test]
+fn input_swap_can_unsort_channel_announcement_node_ids() {
+    let original = generate_channel_announcement_program(0);
+    let build_idx = find_operation!(original, Operation::BuildChannelAnnouncement);
+    let secp = Secp256k1::new();
+    let mut rng = SmallRng::seed_from_u64(0);
+
+    for _ in 0..1000 {
+        let mut program = original.clone();
+        InputSwapMutator.mutate(&mut program, &mut rng);
+        let build = &program.instructions[build_idx];
+        let [node_id_1, node_id_2] = [build.inputs[3], build.inputs[4]].map(|index| {
+            let Operation::LoadPrivateKey(bytes) = program.instructions[index].operation else {
+                panic!("expected LoadPrivateKey");
+            };
+            SecretKey::from_slice(&bytes)
+                .unwrap()
+                .public_key(&secp)
+                .serialize()
+        });
+        if node_id_1 > node_id_2 {
+            assert_well_formed(&program);
+            return;
+        }
+    }
+    panic!("InputSwapMutator never produced unsorted node ids");
 }
 
 // The bitcoin keys the message announces must be the ones committed to by
