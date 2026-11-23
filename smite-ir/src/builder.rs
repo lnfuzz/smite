@@ -217,6 +217,7 @@ impl ProgramBuilder {
                 let sk_idx = self.generate_fresh(VariableType::PrivateKey, rng);
                 self.append(Operation::DerivePoint, &[sk_idx])
             }
+            VariableType::Invoice => self.append(Operation::CreateInvoice, &[]),
             VariableType::Message => {
                 panic!("cannot generate fresh Message: requires composed inputs")
             }
