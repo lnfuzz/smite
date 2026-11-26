@@ -14,7 +14,7 @@ use bitcoin::secp256k1;
 use serde::Deserialize;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, http_post};
+use smite::rpc::{RpcError, http_request};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -85,13 +85,19 @@ impl EclairRpc {
         Self { api_port }
     }
 
-    /// Calls an Eclair REST method with a form-encoded body.
-    fn run(&self, method: &str, form: &str) -> Result<serde_json::Value, RpcError> {
+    /// Calls the Eclair REST `endpoint` as a POST with a form-encoded body.
+    fn run(&self, endpoint: &str, form: &str) -> Result<serde_json::Value, RpcError> {
         let headers = [
             ("Authorization", API_AUTHORIZATION),
             ("Content-Type", "application/x-www-form-urlencoded"),
         ];
-        http_post(self.api_port, &format!("/{method}"), &headers, form)
+        http_request(
+            "POST",
+            self.api_port,
+            &format!("/{endpoint}"),
+            &headers,
+            form,
+        )
     }
 }
 
