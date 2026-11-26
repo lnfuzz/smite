@@ -70,7 +70,8 @@ impl RpcError {
 /// Panics on any other error, i.e., a malformed request or response.
 fn call_failed(e: io::Error, request: &str) -> RpcError {
     match e.kind() {
-        ErrorKind::ConnectionRefused
+        ErrorKind::NotFound
+        | ErrorKind::ConnectionRefused
         | ErrorKind::ConnectionReset
         | ErrorKind::ConnectionAborted
         | ErrorKind::BrokenPipe
@@ -86,8 +87,8 @@ fn call_failed(e: io::Error, request: &str) -> RpcError {
 ///
 /// # Errors
 ///
-/// Returns an [`RpcError`] if the call fails to complete: the connection fails,
-/// or the response times out or is cut short.
+/// Returns an [`RpcError`] if the call fails to complete: the socket does not
+/// exist, the connection fails, or the response times out or is cut short.
 ///
 /// # Panics
 ///
@@ -287,6 +288,16 @@ mod tests {
 
         let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn unix_rpc_target_not_started() {
+        // No socket file yet, as before the target has created it.
+        let temp_dir = TempDir::new().unwrap();
+        let socket = temp_dir.path().join("rpc.sock");
+
+        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
