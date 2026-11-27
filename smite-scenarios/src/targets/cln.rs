@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, unix_rpc};
+use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, TEARDOWN_RPC_TIMEOUT, unix_rpc};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -59,12 +59,17 @@ impl ClnConfig {
 pub struct ClnRpc {
     /// Path to the CLN node's unix RPC socket.
     rpc_socket: PathBuf,
+    /// Read/write timeout for each call.
+    timeout: Duration,
 }
 
 impl ClnRpc {
-    fn new(cln_dir: &Path) -> Self {
+    /// Creates an RPC handle for the lightningd socket in `cln_dir`, with
+    /// `timeout` bounding each read and write of every call.
+    fn new(cln_dir: &Path, timeout: Duration) -> Self {
         Self {
             rpc_socket: cln_dir.join("regtest").join("lightning-rpc"),
+            timeout,
         }
     }
 
@@ -74,7 +79,7 @@ impl ClnRpc {
         method: &str,
         params: impl serde::Serialize,
     ) -> Result<serde_json::Value, RpcError> {
-        unix_rpc(&self.rpc_socket, method, params)
+        unix_rpc(&self.rpc_socket, method, params, self.timeout)
     }
 }
 
@@ -202,8 +207,11 @@ impl ClnTarget {
             blockheight: u64,
         }
 
-        let info: GetInfoResponse =
-            Self::rpc_json(&ClnRpc::new(cln_dir), "getinfo", serde_json::json!({}))?;
+        let info: GetInfoResponse = Self::rpc_json(
+            &ClnRpc::new(cln_dir, SETUP_RPC_TIMEOUT),
+            "getinfo",
+            serde_json::json!({}),
+        )?;
 
         log::info!(
             "CLN identity pubkey: {}, blockheight: {}",
@@ -237,7 +245,7 @@ impl ClnTarget {
             status: String,
         }
 
-        let mut rpc = ClnRpc::new(cln_dir);
+        let mut rpc = ClnRpc::new(cln_dir, SETUP_RPC_TIMEOUT);
         let NewAddrResponse { bech32 } = Self::rpc_json(
             &rpc,
             "newaddr",
@@ -288,7 +296,9 @@ impl Drop for ClnTarget {
         // and prevents LLVM coverage profraw data from being written. The `stop`
         // RPC triggers a clean exit through the event loop, running atexit handlers.
         log::debug!("lightningd: requesting graceful shutdown via stop RPC");
-        match self.rpc().run("stop", serde_json::json!({})) {
+        // We don't use `self.rpc()` here, since its fuzzing timeout is too
+        // short for a loaded target to stop in time.
+        match ClnRpc::new(&self.cln_dir, TEARDOWN_RPC_TIMEOUT).run("stop", serde_json::json!({})) {
             Ok(_) => {
                 // Wait for lightningd to fully exit with a timeout. The RPC
                 // response is sent just before `return` from main(), so there's
@@ -345,7 +355,7 @@ impl Target for ClnTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        ClnRpc::new(&self.cln_dir)
+        ClnRpc::new(&self.cln_dir, FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, http_request};
+use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -67,15 +67,19 @@ pub struct LndRpc {
     rest_port: u16,
     /// Hex-encoded macaroon authorizing REST calls.
     macaroon: String,
+    /// Read/write timeout for each call.
+    timeout: Duration,
 }
 
 impl LndRpc {
     /// Creates an RPC handle for the LND REST API on `rest_port`, authorized
-    /// by the hex-encoded `macaroon`.
-    fn new(rest_port: u16, macaroon: String) -> Self {
+    /// by the hex-encoded `macaroon`, with `timeout` bounding the connect and
+    /// each read and write of every call.
+    fn new(rest_port: u16, macaroon: String, timeout: Duration) -> Self {
         Self {
             rest_port,
             macaroon,
+            timeout,
         }
     }
 
@@ -94,6 +98,7 @@ impl LndRpc {
             &format!("/v1/{endpoint}"),
             &headers,
             body,
+            self.timeout,
         )
     }
 }
@@ -232,7 +237,7 @@ impl LndTarget {
         // LND rejects getinfo until its RPC server is active, and http_request
         // panics on rejections, so check the state first. The state endpoint
         // needs no macaroon, and macaroons may not exist yet.
-        let state_rpc = LndRpc::new(config.lnd_rest_port, String::new());
+        let state_rpc = LndRpc::new(config.lnd_rest_port, String::new(), SETUP_RPC_TIMEOUT);
         let GetStateResponse { state } = Self::rpc_json(&state_rpc, "state")?;
         if !matches!(state.as_str(), "RPC_ACTIVE" | "SERVER_ACTIVE") {
             return Err(TargetError::StartFailed("lnd RPC not active yet".into()));
@@ -243,6 +248,7 @@ impl LndTarget {
             hex::encode(fs::read(
                 lnd_dir.join("data/chain/bitcoin/regtest/readonly.macaroon"),
             )?),
+            SETUP_RPC_TIMEOUT,
         );
         // NOTE: getinfo is currently just under LND's 2048-byte chunked
         // encoding threshold, which http_request does not support. Revisit
@@ -322,7 +328,7 @@ impl Target for LndTarget {
             lnd_dir.join("data/chain/bitcoin/regtest/invoice.macaroon"),
         )?);
         Self::fund_wallet(
-            &LndRpc::new(config.lnd_rest_port, macaroon.clone()),
+            &LndRpc::new(config.lnd_rest_port, macaroon.clone(), SETUP_RPC_TIMEOUT),
             &bitcoin_cli,
         )?;
         let addr = SocketAddr::from(([127, 0, 0, 1], config.lnd_p2p_port));
@@ -350,7 +356,7 @@ impl Target for LndTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        LndRpc::new(self.rest_port, self.macaroon.clone())
+        LndRpc::new(self.rest_port, self.macaroon.clone(), FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {

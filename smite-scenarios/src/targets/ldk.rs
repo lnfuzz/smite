@@ -13,7 +13,7 @@ use std::time::Duration;
 use bitcoin::secp256k1;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, unix_rpc};
+use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, TEARDOWN_RPC_TIMEOUT, unix_rpc};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -58,16 +58,27 @@ impl LdkConfig {
 pub struct LdkRpc {
     /// Path to the wrapper's Unix RPC socket.
     rpc_socket: PathBuf,
+    /// Read/write timeout for each call.
+    timeout: Duration,
 }
 
 impl LdkRpc {
+    /// Creates an RPC handle for the wrapper's Unix socket at `rpc_socket`,
+    /// with `timeout` bounding each read and write of every call.
+    fn new(rpc_socket: PathBuf, timeout: Duration) -> Self {
+        Self {
+            rpc_socket,
+            timeout,
+        }
+    }
+
     /// Calls a wrapper JSON-RPC method over its Unix socket.
     fn run(
         &self,
         method: &str,
         params: impl serde::Serialize,
     ) -> Result<serde_json::Value, RpcError> {
-        unix_rpc(&self.rpc_socket, method, params)
+        unix_rpc(&self.rpc_socket, method, params, self.timeout)
     }
 }
 
@@ -195,7 +206,11 @@ impl Drop for LdkTarget {
         // data. The `stop` RPC makes the wrapper stop the node and return from
         // main(), so the profraw data is written.
         log::debug!("ldk-node-wrapper: requesting graceful shutdown via stop RPC");
-        match self.rpc().run("stop", serde_json::json!({})) {
+        // We don't use `self.rpc()` here, since its fuzzing timeout is too
+        // short for a loaded target to stop in time.
+        match LdkRpc::new(self.rpc_socket.clone(), TEARDOWN_RPC_TIMEOUT)
+            .run("stop", serde_json::json!({}))
+        {
             Ok(_) => {
                 // Wait for the wrapper to fully exit with a timeout. The RPC
                 // response is sent before `node.stop()` runs, so the wrapper is
@@ -252,9 +267,7 @@ impl Target for LdkTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        LdkRpc {
-            rpc_socket: self.rpc_socket.clone(),
-        }
+        LdkRpc::new(self.rpc_socket.clone(), FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {

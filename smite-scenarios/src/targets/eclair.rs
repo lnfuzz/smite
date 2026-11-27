@@ -14,7 +14,7 @@ use bitcoin::secp256k1;
 use serde::Deserialize;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, http_request};
+use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -77,12 +77,15 @@ impl EclairConfig {
 pub struct EclairRpc {
     /// Eclair REST API port.
     api_port: u16,
+    /// Read/write timeout for each call.
+    timeout: Duration,
 }
 
 impl EclairRpc {
-    /// Creates an RPC handle for the Eclair REST API on `api_port`.
-    fn new(api_port: u16) -> Self {
-        Self { api_port }
+    /// Creates an RPC handle for the Eclair REST API on `api_port`, with
+    /// `timeout` bounding the connect and each read and write of every call.
+    fn new(api_port: u16, timeout: Duration) -> Self {
+        Self { api_port, timeout }
     }
 
     /// Calls the Eclair REST `endpoint` as a POST with a form-encoded body.
@@ -97,6 +100,7 @@ impl EclairRpc {
             &format!("/{endpoint}"),
             &headers,
             form,
+            self.timeout,
         )
     }
 }
@@ -232,7 +236,7 @@ impl EclairTarget {
             block_height: u64,
         }
 
-        let result = EclairRpc::new(config.eclair_api_port)
+        let result = EclairRpc::new(config.eclair_api_port, SETUP_RPC_TIMEOUT)
             .run("getinfo", "")
             .map_err(|e| TargetError::StartFailed(format!("eclair getinfo failed: {e}")))?;
         let info: GetInfoResponse = serde_json::from_value(result).map_err(|e| {
@@ -289,7 +293,7 @@ impl Target for EclairTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        EclairRpc::new(self.api_port)
+        EclairRpc::new(self.api_port, FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {

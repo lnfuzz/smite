@@ -12,7 +12,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Read/write timeout for RPC I/O, so a hung target cannot block forever.
+/// Read/write timeout for RPCs made while executing a fuzz input. Short, so a
+/// hung target is detected quickly.
 ///
 /// To determine the timeout value, we measured target response times to invoice
 /// creation within the Nyx VM while running fuzzing campaigns that saturated
@@ -28,7 +29,16 @@ use serde_json::Value;
 /// TODO: Once HTLC/commitment operations are supported, measure response times
 /// with programs that exercise invoice resolution and increase timeout if
 /// needed.
-const RPC_IO_TIMEOUT: Duration = Duration::from_secs(1);
+pub const FUZZ_RPC_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Read/write timeout for RPCs made while starting a target. Long enough for a
+/// heavily loaded target to answer, but bounded so a hung target cannot block
+/// forever.
+pub const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read/write timeout for RPCs made while stopping a target, for the same
+/// reasons as [`SETUP_RPC_TIMEOUT`].
+pub const TEARDOWN_RPC_TIMEOUT: Duration = SETUP_RPC_TIMEOUT;
 
 /// A target RPC call failed: the connection failed, or the response timed out
 /// or was cut short.
@@ -83,7 +93,7 @@ fn call_failed(e: io::Error, request: &str) -> RpcError {
 }
 
 /// Sends a JSON-RPC request over the Unix socket at `socket` and returns the
-/// response's `result`.
+/// response's `result`, with `timeout` bounding each read and write.
 ///
 /// # Errors
 ///
@@ -94,7 +104,12 @@ fn call_failed(e: io::Error, request: &str) -> RpcError {
 ///
 /// - If `params` cannot be serialized or the response is not valid JSON-RPC.
 /// - If the target answers with a JSON-RPC `error`.
-pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<Value, RpcError> {
+pub fn unix_rpc(
+    socket: &Path,
+    method: &str,
+    params: impl Serialize,
+    timeout: Duration,
+) -> Result<Value, RpcError> {
     /// A JSON-RPC response from target. `jsonrpc` and `id` are echoed
     /// back but unused, and exactly one of `result` or `error` is set.
     #[derive(Deserialize)]
@@ -107,9 +122,8 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<V
     let response = (|| -> io::Result<RpcResponse> {
         // Connect to target's RPC socket.
         let mut sock = UnixStream::connect(socket)?;
-        sock.set_read_timeout(Some(RPC_IO_TIMEOUT))
-            .expect("valid timeout");
-        sock.set_write_timeout(Some(RPC_IO_TIMEOUT))
+        sock.set_read_timeout(Some(timeout)).expect("valid timeout");
+        sock.set_write_timeout(Some(timeout))
             .expect("valid timeout");
 
         // Write the request to the socket.
@@ -143,7 +157,8 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<V
 }
 
 /// Sends an HTTP `method` request (e.g., `GET` or `POST`) with `body` to
-/// `localhost:{port}{path}` and returns the JSON response body.
+/// `localhost:{port}{path}` and returns the JSON response body, with `timeout`
+/// bounding the connect and each read and write.
 ///
 /// # Errors
 ///
@@ -160,14 +175,14 @@ pub fn http_request(
     path: &str,
     headers: &[(&str, &str)],
     body: &str,
+    timeout: Duration,
 ) -> Result<Value, RpcError> {
     let (status, response) = (|| -> io::Result<(String, Vec<u8>)> {
         // Connect to target's HTTP port.
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let sock = TcpStream::connect_timeout(&addr, RPC_IO_TIMEOUT)?;
-        sock.set_read_timeout(Some(RPC_IO_TIMEOUT))
-            .expect("valid timeout");
-        sock.set_write_timeout(Some(RPC_IO_TIMEOUT))
+        let sock = TcpStream::connect_timeout(&addr, timeout)?;
+        sock.set_read_timeout(Some(timeout)).expect("valid timeout");
+        sock.set_write_timeout(Some(timeout))
             .expect("valid timeout");
         let mut conn = BufReader::new(sock);
 
@@ -231,6 +246,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    /// Read/write timeout for tests where the target hangs, so the expected
+    /// timeout fires quickly.
+    const HANG_RPC_TIMEOUT: Duration = Duration::from_millis(50);
+
     /// Spawns an RPC server for one connection: it reads the request, runs
     /// `reply` on the stream, then keeps the connection open until the client
     /// closes it. The thread returns the request it read, if any.
@@ -265,7 +284,7 @@ mod tests {
                 .unwrap();
         });
 
-        let result = unix_rpc(&socket, "getblockcount", json!([])).unwrap();
+        let result = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap();
         assert_eq!(result, json!(101));
 
         let request = handle.join().unwrap();
@@ -287,7 +306,7 @@ mod tests {
         let socket = temp_dir.path().join("rpc.sock");
         drop(UnixListener::bind(&socket).unwrap());
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     }
 
@@ -297,7 +316,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let socket = temp_dir.path().join("rpc.sock");
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
@@ -315,6 +334,7 @@ mod tests {
             &socket,
             "sendrawtransaction",
             json!({ "hexstring": "00".repeat(2 << 20) }),
+            HANG_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
@@ -336,6 +356,7 @@ mod tests {
             &socket,
             "sendrawtransaction",
             json!({ "hexstring": "00".repeat(2 << 20) }),
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
@@ -353,7 +374,7 @@ mod tests {
             stream.read_exact(&mut [0]).unwrap();
         });
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
     }
 
@@ -364,7 +385,7 @@ mod tests {
         let (_temp_dir, socket, _handle) =
             serve_unix(|stream| stream.shutdown(Shutdown::Both).unwrap());
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -373,7 +394,7 @@ mod tests {
         // A hung target reads the request but never answers.
         let (_temp_dir, socket, _handle) = serve_unix(|_| {});
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), HANG_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
     }
 
@@ -385,7 +406,7 @@ mod tests {
             stream.shutdown(Shutdown::Both).unwrap();
         });
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -396,7 +417,7 @@ mod tests {
         let (_temp_dir, socket, _handle) =
             serve_unix(|stream| stream.write_all(b"not json").unwrap());
 
-        let _ = unix_rpc(&socket, "getblockcount", json!([]));
+        let _ = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT);
     }
 
     #[test]
@@ -407,7 +428,7 @@ mod tests {
         // A target bug: the response is JSON but not a JSON-RPC object.
         let (_temp_dir, socket, _handle) = serve_unix(|stream| stream.write_all(b"[]").unwrap());
 
-        let _ = unix_rpc(&socket, "getblockcount", json!([]));
+        let _ = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT);
     }
 
     #[test]
@@ -424,7 +445,12 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = unix_rpc(&socket, "getblockhash", json!({ "height": 102 }));
+        let _ = unix_rpc(
+            &socket,
+            "getblockhash",
+            json!({ "height": 102 }),
+            FUZZ_RPC_TIMEOUT,
+        );
     }
 
     /// Spawns an HTTP server for one connection: it reads the request (head and
@@ -485,6 +511,7 @@ mod tests {
             "/v1/getinfo",
             &[("Grpc-Metadata-macaroon", "0201")],
             "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap();
         assert_eq!(result, json!({"block_height": 101}));
@@ -523,6 +550,7 @@ mod tests {
                 ("Content-Type", "application/x-www-form-urlencoded"),
             ],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap();
         assert_eq!(result, json!(101));
@@ -555,6 +583,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
@@ -575,6 +604,7 @@ mod tests {
             "/sendrawtransaction",
             &[("Grpc-Metadata-macaroon", "0201")],
             &format!(r#"{{"hexstring":"{}"}}"#, "00".repeat(32 << 20)),
+            HANG_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
@@ -597,6 +627,7 @@ mod tests {
             "/sendrawtransaction",
             &[("Grpc-Metadata-macaroon", "0201")],
             &format!(r#"{{"hexstring":"{}"}}"#, "00".repeat(32 << 20)),
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
@@ -619,6 +650,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
@@ -636,6 +668,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
@@ -652,6 +685,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            HANG_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
@@ -671,6 +705,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
@@ -692,6 +727,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
@@ -713,6 +749,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
@@ -735,6 +772,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
@@ -756,6 +794,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
@@ -775,6 +814,7 @@ mod tests {
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
@@ -798,6 +838,7 @@ mod tests {
             "/getblockhash",
             &[("Grpc-Metadata-macaroon", "0201")],
             r#"{"height":102}"#,
+            FUZZ_RPC_TIMEOUT,
         );
     }
 }
