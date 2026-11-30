@@ -2021,6 +2021,25 @@ fn execute_recv_channel_ready_rejects_reused_our_channel_ready_pubkey() {
     )));
 }
 
+#[test]
+fn execute_recv_implicit_revoke_and_ack_unknown_channel() {
+    // No channel is tracked, so a `revoke_and_ack` received while waiting for
+    // `accept_channel` is a violation.
+    let err = Fixture::new()
+        .queue(&revoke_and_ack_reply(
+            sample_secret_key(1),
+            sample_pubkey(2),
+        ))
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    let ExecuteError::Violation(Violation::InvalidRevokeAndAck(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
+}
+
 // -- extract_accept_channel_field tests --
 
 // TODO: Once we can actually construct and send accept_channel messages, it

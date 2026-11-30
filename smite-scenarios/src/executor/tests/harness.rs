@@ -616,6 +616,19 @@ pub fn channel_ready_reply(second_per_commitment_point: PublicKey) -> Message {
     })
 }
 
+/// The target's `revoke_and_ack` for the funding flow's channel, revealing
+/// `per_commitment_secret` of the commitment it revokes.
+pub fn revoke_and_ack_reply(
+    per_commitment_secret: SecretKey,
+    next_per_commitment_point: PublicKey,
+) -> Message {
+    Message::RevokeAndAck(RevokeAndAck {
+        channel_id: funding_channel_id(),
+        per_commitment_secret: per_commitment_secret.secret_bytes(),
+        next_per_commitment_point,
+    })
+}
+
 /// A fixture with the target's `accept_channel` and `funding_signed` for the
 /// funding flow queued.
 pub fn recv_funding_signed_fixture() -> Fixture {

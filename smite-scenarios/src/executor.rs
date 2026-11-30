@@ -11,7 +11,7 @@ use smite::bolt::{
     AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
     ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated, FundingSigned, Message,
     MessageType, NodeAnnouncement, OpenChannel, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong,
-    ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
+    RevokeAndAck, ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
@@ -699,6 +699,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// This currently includes:
     /// - `channel_ready`
+    /// - `revoke_and_ack`
     ///
     /// # Errors
     ///
@@ -733,6 +734,14 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     funding_scid,
                     cr,
                 );
+                Ok(true)
+            }
+            Message::RevokeAndAck(ra) => {
+                record_recv_revoke_and_ack(
+                    &mut self.channel_states,
+                    &mut self.revealed_pubkeys,
+                    ra,
+                )?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1546,6 +1555,60 @@ fn record_recv_channel_ready(
             commitment_number: 1,
         },
     );
+}
+
+/// Records a received `revoke_and_ack`'s `next_per_commitment_point` as the
+/// counterparty's per-commitment point on the channel it identifies, for the
+/// commitment two after the one it revokes, and in `revealed_pubkeys` as a
+/// per-commitment point the target revealed. It also revokes the
+/// counterparty's commitment updates.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidRevokeAndAck`] if no channel state exists for
+/// the message's `channel_id`.
+fn record_recv_revoke_and_ack(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    revoke_and_ack: &RevokeAndAck,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `RevokeAndAckOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&revoke_and_ack.channel_id) else {
+        return Err(Violation::InvalidRevokeAndAck(
+            revoke_and_ack.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend its last
+    // `revoke_and_ack`. Once we can send one, leave the state untouched if we
+    // already recorded the one it resends.
+    //
+    // TODO: Check in `RevokeAndAckOracle` that `per_commitment_secret`
+    // generates the point recorded for the revoked commitment.
+    //
+    // The `revoke_and_ack` revokes the counterparty's oldest unrevoked
+    // commitment. The point for the commitment after it was already revealed,
+    // so this point is for the one after that. The next `revoke_and_ack`
+    // revokes the commitment after this one.
+    let commitment_number = state.counterparty_next_revocation_number + 2;
+    state.counterparty_next_revocation_number += 1;
+    state
+        .counterparty_per_commitment_points
+        .insert(commitment_number, revoke_and_ack.next_per_commitment_point);
+    state.revoke_updates(state.holder.counterparty_side());
+
+    // Record the `next_per_commitment_point` as a per-commitment point the
+    // target revealed. It is unique, so record its only origin.
+    revealed_pubkeys.insert(
+        revoke_and_ack.next_per_commitment_point,
+        KeyOrigin::TargetPcp {
+            channel: revoke_and_ack.channel_id,
+            commitment_number,
+        },
+    );
+
+    Ok(())
 }
 
 /// Extracts a field from a parsed `accept_channel` message.
