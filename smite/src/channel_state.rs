@@ -272,6 +272,22 @@ impl ChannelState {
         Ok(())
     }
 
+    /// Records the counterparty's `revoke_and_ack` and returns the commitment
+    /// number of the newly revealed point.
+    pub fn record_counterparty_revoke_and_ack(&mut self, next_point: PublicKey) -> u64 {
+        // The message revokes the oldest unrevoked commitment. The next
+        // commitment's point is already known, so the message reveals the
+        // point for the one after that.
+        let commitment_number = self.counterparty_next_revocation_number + 2;
+        // The next `revoke_and_ack` revokes the commitment right after the one
+        // just revoked.
+        self.counterparty_next_revocation_number += 1;
+        self.counterparty_per_commitment_points
+            .insert(commitment_number, next_point);
+        self.revoke_updates(self.holder.counterparty_side());
+        commitment_number
+    }
+
     /// Forwards the oldest batch of updates applied to `side`'s commitment, if
     /// any, to the other side's, on `revoke_and_ack` sent by `side`. Updates
     /// sent by `side` are dropped, as they are now irrevocably committed.
