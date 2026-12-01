@@ -105,8 +105,11 @@ pub struct ChannelState {
     /// Any later one means the target re-signed a channel it already funded.
     pub funding_signed_received: bool,
     /// The `scriptpubkey` of the `shutdown` we sent, once we have sent one.
-    /// Its presence is what makes a reply expected on this channel.
     pub sent_shutdown_script: Option<Vec<u8>>,
+    /// Whether we sent a `shutdown` after both sides had sent `channel_ready`.
+    /// A target may ignore a `shutdown` it receives before then, so only one
+    /// sent afterwards makes a reply expected on this channel.
+    pub is_shutdown_reply_expected: bool,
     /// The `scriptpubkey` of the peer's `shutdown`, once it has sent one. A
     /// target may ignore any `shutdown` after the first, so its presence means
     /// no further reply is expected on this channel.
@@ -169,6 +172,7 @@ impl ChannelState {
             sent_invalid_signature,
             funding_signed_received: false,
             sent_shutdown_script: None,
+            is_shutdown_reply_expected: false,
             received_shutdown_script: None,
         }
     }

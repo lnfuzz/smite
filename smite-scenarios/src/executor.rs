@@ -1466,20 +1466,13 @@ fn is_channel_ready_expected(
 }
 
 /// Returns `true` if some tracked channel is awaiting a reply to our `shutdown`:
-/// we sent one there, both sides have sent `channel_ready`, and the target has
-/// not replied yet.
-///
-/// A target may ignore our `shutdown` until both `channel_ready`s are exchanged,
-/// so we do not wait for a reply before then. Our `channel_ready` is what
-/// records the holder's next per-commitment point.
+/// we sent one there after both sides had sent `channel_ready`, and the target
+/// has not replied yet.
 fn is_shutdown_expected(channel_states: &HashMap<ChannelId, ChannelState>) -> bool {
     // TODO: we only expect `shutdown` when no updates are outstanding
-    channel_states.values().any(|state| {
-        state.sent_shutdown_script.is_some()
-            && state.received_shutdown_script.is_none()
-            && state.received_channel_ready_point.is_some()
-            && state.next_holder_per_commitment_point().is_some()
-    })
+    channel_states
+        .values()
+        .any(|state| state.is_shutdown_reply_expected && state.received_shutdown_script.is_none())
 }
 
 /// Records a sent `open_channel`, keyed by `temporary_channel_id`, so the
@@ -1625,12 +1618,14 @@ fn record_recv_channel_ready(
     );
 }
 
-/// Records a sent `shutdown`'s `scriptpubkey` in its channel's state, which is
-/// what makes a reply expected there.
+/// Records a sent `shutdown`'s `scriptpubkey` in its channel's state, and
+/// expects a reply there if both sides have sent `channel_ready`.
 ///
-/// The first one is kept: a target may ignore any `shutdown` after the first,
-/// so our first one is what it is replying to. A `shutdown` for a channel we do
-/// not track is not recorded, leaving no reply expected for it.
+/// The first script is kept: a target may ignore any `shutdown` after the
+/// first. A target may also ignore a `shutdown` it receives before both
+/// `channel_ready`s are exchanged, so a later one may be the first it replies
+/// to. A `shutdown` for a channel we do not track is not recorded, leaving no
+/// reply expected for it.
 fn record_send_shutdown(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     shutdown: &Shutdown,
@@ -1639,6 +1634,11 @@ fn record_send_shutdown(
         state
             .sent_shutdown_script
             .get_or_insert_with(|| shutdown.scriptpubkey.clone());
+        let sent_channel_ready = state.next_holder_per_commitment_point().is_some();
+        let received_channel_ready = state.received_channel_ready_point.is_some();
+        if sent_channel_ready && received_channel_ready {
+            state.is_shutdown_reply_expected = true;
+        }
     }
 }
 

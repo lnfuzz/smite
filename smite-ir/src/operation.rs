@@ -268,9 +268,10 @@ pub enum Operation {
     /// `shutdown` was received.
     ///
     /// This is a no-op unless some tracked channel is awaiting a reply to our
-    /// `shutdown`: we sent one there, both sides have sent `channel_ready`, and
-    /// the target has not replied yet. A target may ignore a `shutdown` until
-    /// both `channel_ready`s are exchanged, so no reply is awaited before then.
+    /// `shutdown`: we sent one there after both sides had sent `channel_ready`,
+    /// and the target has not replied yet. A target may ignore a `shutdown` it
+    /// receives before both `channel_ready`s are exchanged, so no reply is
+    /// awaited for one sent before then.
     RecvShutdown,
     /// Mines the given number of blocks on the Bitcoin network.
     MineBlocks(u8),

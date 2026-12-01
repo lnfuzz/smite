@@ -1543,7 +1543,6 @@ fn execute_send_shutdown_records_our_script() {
 
     fx.run(&b.build());
 
-    // Our script is what makes a reply expected on this channel.
     assert_eq!(
         fx.channel_state(&channel_id).sent_shutdown_script,
         Some(script.encode())
@@ -1565,8 +1564,8 @@ fn execute_send_shutdown_keeps_first_script() {
 
     fx.run(&b.build());
 
-    // The target may ignore our second `shutdown`, so the first one is what it
-    // is replying to.
+    // A target may ignore any `shutdown` after the first, so the first one is
+    // kept.
     assert_eq!(
         fx.channel_state(&channel_id).sent_shutdown_script,
         Some(first.encode())
@@ -1747,10 +1746,10 @@ fn execute_recv_shutdown_no_received_channel_ready_is_noop() {
     // and `RecvShutdown` must be a no-op.
     fx.run(&b.build());
 
-    // We sent one, so a reply would be expected once `channel_ready` arrives,
-    // and the queued `shutdown` remains untouched.
+    // We sent it before the target's `channel_ready`, so no reply is expected
+    // even once that arrives, and the queued `shutdown` remains untouched.
     let state = fx.channel_state(&channel_id);
-    assert!(state.sent_shutdown_script.is_some());
+    assert!(!state.is_shutdown_reply_expected);
     assert!(state.received_shutdown_script.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
@@ -1778,9 +1777,80 @@ fn execute_recv_shutdown_no_sent_channel_ready_is_noop() {
     fx.run(&b.build());
 
     let state = fx.channel_state(&channel_id);
+    assert!(!state.is_shutdown_reply_expected);
     assert!(state.received_channel_ready_point.is_some());
     assert!(state.received_shutdown_script.is_none());
     assert_eq!(fx.queued_len(), 1);
+}
+
+#[test]
+fn execute_recv_shutdown_sent_before_channel_ready_is_noop() {
+    let (fx, _) = recv_channel_ready_fixture();
+    let channel_id = funding_channel_id();
+    let mut fx = fx.queue(&Message::Shutdown(Shutdown::for_channel(
+        channel_id,
+        ShutdownScriptVariant::P2wpkh([0xcd; 20]).encode(),
+    )));
+
+    let mut b = ProgramBuilder::new();
+    fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_shutdown(
+        &mut b,
+        channel_id,
+        ShutdownScriptVariant::P2wpkh([0xab; 20]),
+    );
+    send_channel_ready(&mut b, channel_id);
+    b.append(Operation::RecvChannelReady, &[]);
+    b.append(Operation::RecvShutdown, &[]);
+
+    // Both `channel_ready`s are exchanged only after our `shutdown`, which the
+    // target may have ignored, so `RecvShutdown` must be a no-op.
+    fx.run(&b.build());
+
+    let state = fx.channel_state(&channel_id);
+    assert!(!state.is_shutdown_reply_expected);
+    assert!(state.received_channel_ready_point.is_some());
+    assert!(state.next_holder_per_commitment_point().is_some());
+    assert!(state.received_shutdown_script.is_none());
+    assert_eq!(fx.queued_len(), 1);
+}
+
+#[test]
+fn execute_recv_shutdown_resent_after_channel_ready() {
+    let (fx, _) = recv_channel_ready_fixture();
+    let channel_id = funding_channel_id();
+    let target_script = ShutdownScriptVariant::P2wpkh([0xef; 20]);
+    let mut fx = fx.queue(&Message::Shutdown(Shutdown::for_channel(
+        channel_id,
+        target_script.encode(),
+    )));
+
+    let mut b = ProgramBuilder::new();
+    fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_shutdown(
+        &mut b,
+        channel_id,
+        ShutdownScriptVariant::P2wpkh([0xab; 20]),
+    );
+    send_channel_ready(&mut b, channel_id);
+    b.append(Operation::RecvChannelReady, &[]);
+    send_shutdown(
+        &mut b,
+        channel_id,
+        ShutdownScriptVariant::P2wpkh([0xcd; 20]),
+    );
+    b.append(Operation::RecvShutdown, &[]);
+
+    // The target may have ignored our first `shutdown`, but the second one
+    // follows the `channel_ready` exchange, so a reply is expected.
+    fx.run(&b.build());
+
+    let state = fx.channel_state(&channel_id);
+    assert!(state.is_shutdown_reply_expected);
+    assert_eq!(state.received_shutdown_script, Some(target_script.encode()));
+    assert_eq!(fx.queued_len(), 0);
 }
 
 #[test]
@@ -1799,10 +1869,10 @@ fn execute_recv_shutdown_untracked_channel_is_noop() {
         ShutdownScriptVariant::P2wpkh([0xab; 20]),
     ));
 
-    // The established channel has no `shutdown` sent or received, and the
-    // queued `shutdown` remains untouched.
+    // The established channel awaits no reply and has received no `shutdown`,
+    // and the queued `shutdown` remains untouched.
     let state = fx.channel_state(&channel_id);
-    assert!(state.sent_shutdown_script.is_none());
+    assert!(!state.is_shutdown_reply_expected);
     assert!(state.received_shutdown_script.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
