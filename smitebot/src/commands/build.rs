@@ -217,6 +217,7 @@ mod tests {
             afl_env: HashMap::new(),
             afl_flags: Vec::new(),
             tmux_session: None,
+            nyx_log: false,
         }
     }
 

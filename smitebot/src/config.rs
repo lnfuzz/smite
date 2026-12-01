@@ -40,6 +40,9 @@ pub struct CampaignConfig {
     pub afl_flags: Vec<String>,
     /// Custom tmux session name; defaults to the campaign ID when absent.
     pub tmux_session: Option<String>,
+    /// Writes each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log`.
+    #[serde(default)]
+    pub nyx_log: bool,
 }
 
 /// Lightning Network implementation to target.

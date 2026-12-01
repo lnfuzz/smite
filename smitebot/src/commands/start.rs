@@ -510,6 +510,11 @@ fn build_runner_shell_cmd(
     for (k, v) in &config.afl_env {
         envs.push((k.clone(), v.clone()));
     }
+    // Per runner, since each afl-fuzz truncates the file it is given.
+    if config.nyx_log {
+        let log = config.output_dir.join(id.to_string()).join("nyx.log");
+        envs.push(("AFL_NYX_LOG".to_string(), log.display().to_string()));
+    }
 
     let mut parts: Vec<String> = envs
         .iter()
@@ -870,6 +875,19 @@ mod tests {
         assert!(cmd.contains("AFL_TESTCACHE_SIZE='500'"));
         // Primary uses the default schedule: no -p flag.
         assert!(!cmd.contains("-p"));
+    }
+
+    #[test]
+    fn build_runner_shell_cmd_nyx_log_per_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = sample_config(dir.path());
+        let seed_dir = dir.path().join("seeds");
+        assert!(!build_runner_shell_cmd(&config, 3, &seed_dir, None).contains("AFL_NYX_LOG"));
+
+        config.nyx_log = true;
+        let cmd = build_runner_shell_cmd(&config, 3, &seed_dir, None);
+        let log = dir.path().join("out/3/nyx.log");
+        assert!(cmd.contains(&format!("AFL_NYX_LOG='{}'", log.display())));
     }
 
     #[test]
