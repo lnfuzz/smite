@@ -30,6 +30,10 @@ sharedir = "/tmp/smite-nyx"
 # Custom tmux session name (default: campaign ID).
 # tmux_session = "my-lnd-campaign"
 
+# Write each runner's Nyx hprintf output to <output_dir>/<id>/nyx.log.
+# Scenario logs also need SMITE_NYX_LOG=1 in the workload's init.sh.
+# nyx_log = true
+
 # Extra CLI flags appended to afl-fuzz.
 # afl_flags = ["-t", "1000+"]
 

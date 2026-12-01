@@ -502,10 +502,15 @@ fn build_runner_shell_cmd(
     let (strategy_flags, strategy_envs) =
         runner_strategy(id, config.runners, testcache_mb, has_custom_mutator);
 
-    // Env precedence: strategy → IR mutator → user afl_env (last wins).
+    // Env precedence: strategy → IR mutator → nyx_log → user afl_env (last wins).
     let mut envs = strategy_envs;
     for (k, v) in ir_mutator_envs(config) {
         envs.push((k.to_string(), v));
+    }
+    // Per runner, since each afl-fuzz truncates the file it is given.
+    if config.nyx_log {
+        let log = config.output_dir.join(id.to_string()).join("nyx.log");
+        envs.push(("AFL_NYX_LOG".to_string(), log.display().to_string()));
     }
     for (k, v) in &config.afl_env {
         envs.push((k.clone(), v.clone()));
@@ -870,6 +875,39 @@ mod tests {
         assert!(cmd.contains("AFL_TESTCACHE_SIZE='500'"));
         // Primary uses the default schedule: no -p flag.
         assert!(!cmd.contains("-p"));
+    }
+
+    #[test]
+    fn build_runner_shell_cmd_nyx_log_per_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = sample_config(dir.path());
+        let seed_dir = dir.path().join("seeds");
+        assert!(!build_runner_shell_cmd(&config, 3, &seed_dir, None).contains("AFL_NYX_LOG"));
+
+        config.nyx_log = true;
+        let cmd = build_runner_shell_cmd(&config, 3, &seed_dir, None);
+        let log = dir.path().join("out/3/nyx.log");
+        assert!(cmd.contains(&format!("AFL_NYX_LOG='{}'", log.display())));
+    }
+
+    #[test]
+    fn build_runner_shell_cmd_afl_env_overrides_nyx_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = sample_config(dir.path());
+        config.nyx_log = true;
+        config
+            .afl_env
+            .insert("AFL_NYX_LOG".to_string(), "/tmp/custom.log".to_string());
+        let seed_dir = dir.path().join("seeds");
+
+        let cmd = build_runner_shell_cmd(&config, 3, &seed_dir, None);
+
+        let log = dir.path().join("out/3/nyx.log");
+        let default_pos = cmd
+            .find(&format!("AFL_NYX_LOG='{}'", log.display()))
+            .unwrap();
+        let user_pos = cmd.find("AFL_NYX_LOG='/tmp/custom.log'").unwrap();
+        assert!(user_pos > default_pos);
     }
 
     #[test]

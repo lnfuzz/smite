@@ -33,6 +33,7 @@ struct ConfigReport {
     output_dir: String,
     sharedir: String,
     image: String,
+    nyx_log: bool,
     afl_env: HashMap<String, String>,
     afl_flags: Vec<String>,
     errors: Vec<String>,
@@ -65,6 +66,7 @@ impl ConfigCommand {
                         output_dir: config.output_dir.display().to_string(),
                         sharedir: config.sharedir.display().to_string(),
                         image: config.image_tag(),
+                        nyx_log: config.nyx_log,
                         afl_env: config.afl_env.clone(),
                         afl_flags: config.afl_flags.clone(),
                         errors,
@@ -86,6 +88,7 @@ impl ConfigCommand {
                     println!("output_dir: {}", config.output_dir.display());
                     println!("sharedir:   {}", config.sharedir.display());
                     println!("image:      {}", config.image_tag());
+                    println!("nyx_log:    {}", config.nyx_log);
                     for (key, val) in &config.afl_env {
                         println!("afl_env:    {key}={val}");
                     }
@@ -132,6 +135,7 @@ mod tests {
             output_dir: "/tmp/out".to_string(),
             sharedir: "/tmp/nyx".to_string(),
             image: "smite-lnd-encrypted_bytes".to_string(),
+            nyx_log: true,
             afl_env: HashMap::from([("AFL_KEEP_TIMEOUTS".to_string(), "1".to_string())]),
             afl_flags: vec!["-t".to_string(), "1000+".to_string()],
             errors: vec!["aflpp_path does not exist: /home/user/AFLplusplus".to_string()],
@@ -145,6 +149,7 @@ mod tests {
         assert_eq!(parsed["runners"], 8);
         assert_eq!(parsed["valid"], false);
         assert_eq!(parsed["seed_dir"], "/tmp/seeds");
+        assert_eq!(parsed["nyx_log"], true);
         assert_eq!(parsed["afl_env"]["AFL_KEEP_TIMEOUTS"], "1");
         assert_eq!(parsed["afl_flags"][0], "-t");
         assert_eq!(
