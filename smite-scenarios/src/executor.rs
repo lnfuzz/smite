@@ -1059,10 +1059,9 @@ fn build_channel_ready(
     if let Some(state) = channel_states.get_mut(&channel_id)
         && state.holder_commitment_state().commitment_number == 0
     {
-        let next_point = state.next_holder_per_commitment_point_mut();
-        if next_point.is_none() {
-            *next_point = Some(second_per_commitment_point);
-        }
+        state
+            .holder_next_per_commitment_point
+            .get_or_insert(second_per_commitment_point);
     }
 
     // Record the sent `second_per_commitment_point` as ours, whether or not the
@@ -1377,26 +1376,33 @@ fn recv_non_ping(
     result
 }
 
-/// Returns `true` if the target owes us a `channel_ready` message.
-///
-/// A `channel_ready` is expected when a tracked channel has not yet received
-/// one, the advertised funding outpoint pays the negotiated funding output, the
-/// funding transaction was mined only after we sent `funding_created`, we have
-/// not sent a signature the peer is required to reject, and it has at least
-/// `minimum_depth` confirmations (as specified in the received
-/// `accept_channel`).
+/// Returns `true` if the target owes us a `channel_ready` message on any
+/// tracked channel, as judged by [`is_channel_ready_expected_on`].
 fn is_channel_ready_expected(
     channel_states: &HashMap<ChannelId, ChannelState>,
     bitcoin_cli: &mut impl BitcoinRpc,
 ) -> bool {
-    channel_states.values().any(|state| {
-        state.received_channel_ready_point.is_none()
-            && state.is_funding_outpoint_valid
-            && !state.was_funding_mined_prematurely
-            && !state.sent_invalid_signature
-            && bitcoin_cli.get_transaction_confirmations(state.config.funding_outpoint.txid)
-                >= state.config.minimum_depth
-    })
+    channel_states
+        .values()
+        .any(|state| is_channel_ready_expected_on(state, bitcoin_cli))
+}
+
+/// Returns `true` if the target owes us a `channel_ready` message on the
+/// channel in `state`.
+///
+/// A `channel_ready` is expected when the channel has not yet received one,
+/// the advertised funding outpoint pays the negotiated funding output, the
+/// funding transaction was mined only after we sent `funding_created`, we have
+/// not sent a signature the peer is required to reject, and it has at least
+/// `minimum_depth` confirmations (as specified in the received
+/// `accept_channel`).
+fn is_channel_ready_expected_on(state: &ChannelState, bitcoin_cli: &mut impl BitcoinRpc) -> bool {
+    !state.counterparty_per_commitment_points.contains_key(&1)
+        && state.is_funding_outpoint_valid
+        && !state.was_funding_mined_prematurely
+        && !state.sent_invalid_signature
+        && bitcoin_cli.get_transaction_confirmations(state.config.funding_outpoint.txid)
+            >= state.config.minimum_depth
 }
 
 /// Records a sent `open_channel`, keyed by `temporary_channel_id`, so the
@@ -1493,8 +1499,9 @@ fn record_recv_funding_signed(
 }
 
 /// Records a received `channel_ready`'s `second_per_commitment_point` as the
-/// counterparty's next per-commitment point on the channel it identifies, and
-/// in `revealed_pubkeys` as a per-commitment point the target revealed.
+/// counterparty's per-commitment point on the channel it identifies, for
+/// commitment number 1, and in `revealed_pubkeys` as a per-commitment point the
+/// target revealed.
 ///
 /// # Panics
 ///
@@ -1521,14 +1528,13 @@ fn record_recv_channel_ready(
         revealed_scids.insert(real_scid, channel_ready.channel_id);
     }
 
-    // Only the first `channel_ready` sets these. `ChannelReadyOracle` checks
-    // resends against its point, and a resend's point is stale once the
-    // commitment state advances, so it must not overwrite the next point.
-    if state.received_channel_ready_point.is_none() {
-        state.received_channel_ready_point = Some(channel_ready.second_per_commitment_point);
-        *state.next_counterparty_per_commitment_point_mut() =
-            Some(channel_ready.second_per_commitment_point);
-    }
+    // Only the first `channel_ready` records its point, for commitment number 1.
+    // `ChannelReadyOracle` checks resends against it, so a resend must not
+    // overwrite it.
+    state
+        .counterparty_per_commitment_points
+        .entry(1)
+        .or_insert(channel_ready.second_per_commitment_point);
 
     // Record the `second_per_commitment_point` as a per-commitment point the
     // target revealed, for commitment number 1. It is unique, so record its
