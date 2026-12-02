@@ -8,6 +8,7 @@ use crate::channel_tx::{
     ChannelCommitments, ChannelConfig, CommitmentError, CommitmentState, HolderIdentity, Htlc, Side,
 };
 use bitcoin::secp256k1::PublicKey;
+use bitcoin::secp256k1::ecdsa::Signature;
 use std::collections::{HashMap, VecDeque};
 
 /// A commitment update sent by one side, applied to each side's commitment in
@@ -86,6 +87,11 @@ pub struct ChannelState {
     pub counterparty_per_commitment_points: HashMap<u64, PublicKey>,
     /// Commitment number the counterparty's next `revoke_and_ack` revokes.
     pub counterparty_next_revocation_number: u64,
+    /// Whether the counterparty surely replies with a `revoke_and_ack` to the
+    /// last `commitment_signed` we sent, which holds only if we sent it after
+    /// both sides sent `channel_ready` and before we sent `shutdown`. Outside
+    /// that window it may not reply, so we do not wait to avoid hanging.
+    pub counterparty_owes_revoke_and_ack: bool,
     /// Whether the on-chain output at the advertised funding outpoint matches
     /// the negotiated funding script and amount.
     pub is_funding_outpoint_valid: bool,
@@ -103,6 +109,8 @@ pub struct ChannelState {
     /// Whether a `funding_signed` has already been accepted for this channel.
     /// Any later one means the target re-signed a channel it already funded.
     pub funding_signed_received: bool,
+    /// Whether we sent a `shutdown`.
+    pub sent_shutdown: bool,
     /// Whether we sent a `shutdown` after both sides sent `channel_ready`.
     pub sent_shutdown_after_channel_ready_exchange: bool,
     /// The `scriptpubkey` of the peer's `shutdown`, once it has sent one. A
@@ -167,10 +175,12 @@ impl ChannelState {
             holder_next_per_commitment_point: None,
             counterparty_per_commitment_points: HashMap::from([(0, counterparty_first_pcp)]),
             counterparty_next_revocation_number: 0,
+            counterparty_owes_revoke_and_ack: false,
             is_funding_outpoint_valid,
             was_funding_mined_prematurely,
             sent_invalid_signature,
             funding_signed_received: false,
+            sent_shutdown: false,
             sent_shutdown_after_channel_ready_exchange: false,
             received_shutdown_script: None,
         }
@@ -186,6 +196,18 @@ impl ChannelState {
     #[must_use]
     pub fn counterparty_commitment_state(&self) -> &CommitmentState {
         self.commitments.state(self.holder.counterparty_side())
+    }
+
+    /// Returns `true` if signing the counterparty's current commitment requires
+    /// a per-commitment point it has not revealed yet.
+    #[must_use]
+    pub fn is_counterparty_per_commitment_point_missing(&self) -> bool {
+        let commitment = self.counterparty_commitment_state();
+        let is_point_known = self
+            .counterparty_per_commitment_point(commitment.commitment_number)
+            .is_some();
+
+        !is_point_known && self.config.needs_per_commitment_point(commitment)
     }
 
     /// Returns the counterparty's revealed point for `commitment_number`.
@@ -237,6 +259,43 @@ impl ChannelState {
             .queue_mut(update.sender().other())
             .pending_commit
             .push(update);
+    }
+
+    /// Applies pending updates to the counterparty's commitment and advances
+    /// its commitment number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pending update cannot be applied.
+    pub fn advance_counterparty_commitment(&mut self) -> Result<(), CommitmentError> {
+        let counterparty_side = self.holder.counterparty_side();
+        self.commit_updates(counterparty_side)?;
+        self.commitments
+            .advance_commitment_number(counterparty_side);
+        Ok(())
+    }
+
+    /// Signs the counterparty's current commitment and its non-dust HTLC
+    /// outputs in commitment-output order.
+    ///
+    /// Uses the revealed per-commitment point when known. If no output depends
+    /// on that point, the previous point can stand in without affecting the
+    /// signatures.
+    ///
+    /// Callers must check [`Self::is_counterparty_per_commitment_point_missing`]
+    /// before signing and wait for the point if required. Signing with the
+    /// previous point in that case can produce invalid signatures.
+    #[must_use]
+    pub fn sign_counterparty_commitment(&mut self) -> (Signature, Vec<Signature>) {
+        let counterparty_side = self.holder.counterparty_side();
+        let commitment_number = self.counterparty_commitment_state().commitment_number;
+        if let Some(point) = self.counterparty_per_commitment_point(commitment_number) {
+            self.commitments
+                .update_per_commitment_point(counterparty_side, point);
+        }
+
+        self.config
+            .sign_counterparty_commitment(&self.commitments, &self.holder)
     }
 
     /// Applies the updates pending for `side`'s commitment, on the

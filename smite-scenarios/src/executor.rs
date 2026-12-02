@@ -9,14 +9,15 @@ use bitcoin::{OutPoint, ScriptBuf, Txid};
 use smite::bitcoin::{BitcoinCli, TxBlockPosition, Utxo};
 use smite::bolt::{
     AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
-    ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated, FundingSigned, Message,
-    MessageType, NodeAnnouncement, OpenChannel, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong,
-    RevokeAndAck, ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
-    UpdateFee,
+    ChannelReadyTlvs, ChannelUpdate, CommitmentSigned, CommitmentSignedTlvs, Features, FromMessage,
+    FundingCreated, FundingSigned, Message, MessageType, NodeAnnouncement, OpenChannel,
+    OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong, RevokeAndAck, ShortChannelId, Shutdown,
+    TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFee,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
-    ChannelConfig, FundingTransaction, HolderIdentity, Htlc, Side, build_funding_transaction,
+    ChannelConfig, CommitmentError, FundingTransaction, HolderIdentity, Htlc, Side,
+    build_funding_transaction,
 };
 use smite::invoice::Invoice;
 use smite::noise::{ConnectionError, NoiseConnection};
@@ -51,9 +52,6 @@ use std::time::Duration;
 /// Thus a timeout of 1s provides more than a 2x buffer over the slowest
 /// observed response times.
 ///
-/// TODO: Once HTLC/commitment operations are supported, measure response times
-/// for commitment operations and increase timeout if needed.
-///
 /// TODO: Investigate optimizations to the Eclair workload and remeasure
 /// response times to see if timeout can be decreased further.
 pub const RECV_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -66,6 +64,16 @@ pub const RECV_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// FIXME: CLN polls every 30s, so this timeout is not enough for CLN. Look into
 /// reconfiguring or patching CLN to poll more frequently.
 pub const RECV_CHANNEL_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The timeout used when receiving the target's commitment updates,
+/// `commitment_signed` and `revoke_and_ack`.
+///
+/// Longer than [`RECV_IDLE_TIMEOUT`] because a target may hold an HTLC behind a
+/// processing delay before resolving it.
+///
+/// TODO: Measure response times for commitment operations and decrease timeout
+/// if possible.
+pub const RECV_COMMITMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Abstraction over bitcoin-cli operations, allowing mock implementations in tests.
 pub trait BitcoinRpc {
@@ -236,6 +244,11 @@ pub enum ExecuteError {
     #[error("funding: {0}")]
     InsufficientFunds(#[from] smite::channel_tx::InsufficientFunds),
 
+    /// Failed to build a commitment, e.g. a queued update cannot be applied or
+    /// a needed per-commitment point is unknown.
+    #[error("commitment: {0}")]
+    Commitment(#[from] CommitmentError),
+
     /// The target broke a protocol invariant. Surfaced to the scenario as a
     /// failure; see [`Violation`] for the full catalog of target-bug findings.
     #[error(transparent)]
@@ -327,6 +340,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     /// - the target sends an unexpected message type
     /// - wallet funds are insufficient to perform a channel operation
     /// - the initial commitment transaction cannot be constructed
+    /// - a commitment cannot be built
     /// - the target commits a [`Violation`]
     ///
     /// # Panics
@@ -528,6 +542,21 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
+                Operation::SendCommitmentSigned => {
+                    // Advance the counterparty's commitment first, so the drain
+                    // can judge whether signing it needs its per-commitment
+                    // point.
+                    let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                    if let Some(state) = self.channel_states.get_mut(&channel_id) {
+                        state.advance_counterparty_commitment()?;
+                    }
+                    self.drain_until_counterparty_per_commitment_point(channel_id, start)?;
+                    let cs = build_commitment_signed(channel_id, &mut self.channel_states);
+                    let encoded = Message::CommitmentSigned(cs).encode();
+                    self.send(&encoded, start)?;
+                    None
+                }
+
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs, &mut self.channel_states);
                     let encoded = Message::Shutdown(sd).encode();
@@ -710,6 +739,45 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 });
             }
         }
+    }
+
+    /// Receives until the per-commitment point of the counterparty's current
+    /// commitment on `channel_id` is known, if signing that commitment needs it.
+    ///
+    /// The counterparty reveals its point for commitment 1 in `channel_ready`,
+    /// and every later one in the `revoke_and_ack` revoking the commitment two
+    /// before it. Both are recorded by [`Self::handle_implicit`].
+    ///
+    /// Returns immediately if `channel_id` is not tracked or the point is
+    /// already known or not required for signing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommitmentError::PerCommitmentPointUnknown`] if the point is
+    /// unknown and the counterparty is not expected to send the message
+    /// revealing it, or any error from [`Self::recv_bolt`], including a timeout
+    /// if the counterparty does not answer.
+    fn drain_until_counterparty_per_commitment_point(
+        &mut self,
+        channel_id: ChannelId,
+        start: std::time::Instant,
+    ) -> Result<(), ExecuteError> {
+        while let Some(state) = self.channel_states.get(&channel_id)
+            && state.is_counterparty_per_commitment_point_missing()
+        {
+            if state.counterparty_owes_revoke_and_ack {
+                // The `revoke_and_ack` to our last `commitment_signed` reveals
+                // the point.
+                self.recv_bolt::<RevokeAndAck>(RECV_COMMITMENT_TIMEOUT, start)?;
+            } else if is_channel_ready_expected_on(state, &mut self.bitcoin_cli) {
+                // The `channel_ready` point is not yet known.
+                self.recv_bolt::<ChannelReady>(RECV_CHANNEL_READY_TIMEOUT, start)?;
+            } else {
+                return Err(CommitmentError::PerCommitmentPointUnknown.into());
+            }
+        }
+
+        Ok(())
     }
 
     /// Handles `msg` if it is one the executor processes implicitly: evaluates
@@ -1203,6 +1271,48 @@ fn build_update_fee(
     }
 }
 
+/// Builds a `CommitmentSigned` for `channel_id`, signing the counterparty's
+/// current commitment and each of its non-dust HTLC outputs.
+/// [`ChannelState::advance_counterparty_commitment`] prepares the commitment
+/// before signing.
+///
+/// Records whether the counterparty owes a `revoke_and_ack` for it.
+///
+/// If the channel is not tracked, there is no commitment to sign, so the
+/// message is built with an all-zero signature and one all-zero HTLC
+/// signature.
+fn build_commitment_signed(
+    channel_id: ChannelId,
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+) -> CommitmentSigned {
+    let Some(state) = channel_states.get_mut(&channel_id) else {
+        let zero_signature =
+            Signature::from_compact(&[0u8; 64]).expect("zero bytes parse as a signature");
+        return CommitmentSigned {
+            channel_id,
+            signature: zero_signature,
+            htlc_signatures: vec![zero_signature],
+            tlvs: CommitmentSignedTlvs::default(),
+        };
+    };
+
+    let (signature, htlc_signatures) = state.sign_counterparty_commitment();
+    // A target may not reply to a `commitment_signed` received before the
+    // `channel_ready` exchange (LND defers it, Eclair drops it) or after our
+    // `shutdown` (it may already be closing), so only expect one in between.
+    state.counterparty_owes_revoke_and_ack =
+        state.is_channel_ready_exchanged() && !state.sent_shutdown;
+
+    CommitmentSigned {
+        channel_id,
+        signature,
+        htlc_signatures,
+        tlvs: CommitmentSignedTlvs {
+            funding_txid: Some(state.config.funding_outpoint.txid),
+        },
+    }
+}
+
 /// Builds a `Shutdown` message from 2 input variables (wire order).
 fn build_shutdown(
     variables: &[Option<Variable>],
@@ -1215,6 +1325,7 @@ fn build_shutdown(
     if let Some(state) = channel_states.get_mut(&channel_id) {
         // TODO: Once we can receive `commitment_signed`, test that a `shutdown` sent
         // between receiving it and sending our `revoke_and_ack` still expects a reply.
+        state.sent_shutdown = true;
         if state.is_channel_ready_exchanged() {
             state.sent_shutdown_after_channel_ready_exchange = true;
         }

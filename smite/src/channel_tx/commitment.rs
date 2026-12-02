@@ -54,6 +54,10 @@ pub enum CommitmentError {
     /// No in-flight HTLC matched the given id and offerer.
     #[error("htlc with the given id and offerer was not found")]
     HtlcNotFound,
+
+    /// The commitment needs its per-commitment point, which is unknown.
+    #[error("per-commitment point needed by the commitment is unknown")]
+    PerCommitmentPointUnknown,
 }
 
 /// Identifies the channel participant relative to the funding flow.
@@ -348,6 +352,31 @@ impl ChannelConfig {
         })
     }
 
+    /// Returns whether the commitment transaction for `state` needs its
+    /// per-commitment point, i.e. has a non-dust HTLC or `to_local` output.
+    #[must_use]
+    pub fn needs_per_commitment_point(&self, state: &CommitmentState) -> bool {
+        let local_side = state.local_side;
+        let local_dust_limit = self.party(local_side).dust_limit_satoshis;
+
+        // Any non-dust HTLC output requires the per-commitment point.
+        if state.htlcs.iter().any(|htlc| {
+            !htlc.is_dust(
+                local_dust_limit,
+                state.feerate_per_kw,
+                &self.channel_type,
+                local_side,
+            )
+        }) {
+            return true;
+        }
+
+        // Calculate `to_local` with no HTLC outputs.
+        let (to_local_value, _) = self.main_output_values(state, 0);
+        // The per-commitment point is needed if the `to_local` output is non-dust.
+        to_local_value >= local_dust_limit
+    }
+
     /// Builds the signatures for the counterparty's commitment transaction:
     /// the funding-input signature plus one signature per non-dust HTLC
     /// output, in commitment-output order.
@@ -478,6 +507,23 @@ impl ChannelConfig {
         sighash.to_byte_array()
     }
 
+    /// Returns the `to_local` and `to_remote` values in satoshis before dust
+    /// trimming. The opener pays the commitment cost based on the number of
+    /// non-dust HTLC outputs.
+    fn main_output_values(&self, state: &CommitmentState, nondust_htlc_count: usize) -> (u64, u64) {
+        let commitment_cost =
+            CommitmentCost::new(state.feerate_per_kw, nondust_htlc_count, &self.channel_type);
+        let opener_balance =
+            (state.opener_balance_msat / 1000).saturating_sub(commitment_cost.total_sat());
+        let acceptor_balance = state.acceptor_balance_msat / 1000;
+
+        // Map opener/acceptor to local/remote for this commitment side.
+        match state.local_side {
+            Side::Opener => (opener_balance, acceptor_balance),
+            Side::Acceptor => (acceptor_balance, opener_balance),
+        }
+    }
+
     /// Builds the lexicographically sorted commitment outputs together with
     /// the mapping from each non-dust HTLC to its output index.
     ///
@@ -499,18 +545,7 @@ impl ChannelConfig {
             tagged_outputs.push((txout, Some(htlc)));
         }
 
-        // Fee and balances.
-        let commitment_cost =
-            CommitmentCost::new(state.feerate_per_kw, nondust_htlc_count, &self.channel_type);
-        let opener_balance =
-            (state.opener_balance_msat / 1000).saturating_sub(commitment_cost.total_sat());
-        let acceptor_balance = state.acceptor_balance_msat / 1000;
-
-        // Map opener/acceptor to local/remote for this commitment side.
-        let (to_local_value, to_remote_value) = match local_side {
-            Side::Opener => (opener_balance, acceptor_balance),
-            Side::Acceptor => (acceptor_balance, opener_balance),
-        };
+        let (to_local_value, to_remote_value) = self.main_output_values(state, nondust_htlc_count);
         let local = self.party(local_side);
         let remote = self.party(local_side.other());
         let has_to_local = to_local_value >= local.dust_limit_satoshis;

@@ -316,7 +316,13 @@ pub struct FundedChannel {
 /// Negotiates [`funded_open_channel`], sends `funding_created` and receives the
 /// peer's `funding_signed`.
 pub fn fund_channel(b: &mut ProgramBuilder) -> FundedChannel {
-    let negotiated = negotiate_channel(b, &funded_open_channel());
+    fund_channel_with(b, &funded_open_channel())
+}
+
+/// Negotiates `oc`, sends `funding_created` and receives the peer's
+/// `funding_signed`.
+pub fn fund_channel_with(b: &mut ProgramBuilder, oc: &SampleOpenChannel) -> FundedChannel {
+    let negotiated = negotiate_channel(b, oc);
     let funding_created = send_funding_created(b);
     let channel_id = b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
 
@@ -335,10 +341,20 @@ pub fn fund_channel_program() -> Program {
     b.build()
 }
 
-/// Funds a channel, mines `confirmations` blocks, and receives the target's
-/// `channel_ready`.
+/// Funds the channel negotiated by [`funded_open_channel`], mines `confirmations`
+/// blocks, and receives the target's `channel_ready`.
 pub fn establish_channel(b: &mut ProgramBuilder, confirmations: u8) -> FundedChannel {
-    let funded = fund_channel(b);
+    establish_channel_with(b, &funded_open_channel(), confirmations)
+}
+
+/// Funds the channel negotiated by `oc`, mines `confirmations` blocks, and
+/// receives the target's `channel_ready`.
+pub fn establish_channel_with(
+    b: &mut ProgramBuilder,
+    oc: &SampleOpenChannel,
+    confirmations: u8,
+) -> FundedChannel {
+    let funded = fund_channel_with(b, oc);
     b.append(Operation::MineBlocks(confirmations), &[]);
     b.append(Operation::RecvChannelReady, &[]);
 
