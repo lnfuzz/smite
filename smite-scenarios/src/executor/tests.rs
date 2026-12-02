@@ -1339,10 +1339,7 @@ fn execute_send_channel_ready() {
     // The holder's next per-commitment point must hold the first
     // `channel_ready`'s point, not any subsequent one.
     let state = fx.channel_state(&channel_id);
-    assert_eq!(
-        *state.next_holder_per_commitment_point(),
-        Some(expected_pcp1)
-    );
+    assert_eq!(state.holder_next_per_commitment_point, Some(expected_pcp1));
 }
 
 #[test]
@@ -1639,10 +1636,7 @@ fn execute_recv_shutdown_skips_implicit_channel_ready() {
     // `shutdown` behind it still arrived.
     let state = fx.channel_state(&channel_id);
     assert_eq!(state.received_shutdown_script, Some(script.encode()));
-    assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
-    );
+    assert_eq!(state.counterparty_channel_ready_point(), Some(target_pcp));
     assert_eq!(fx.queued_len(), 0);
 }
 
@@ -1820,7 +1814,7 @@ fn execute_recv_shutdown_sent_before_sent_channel_ready_is_noop() {
 
     let state = fx.channel_state(&channel_id);
     assert!(!state.sent_shutdown_after_channel_ready_exchange);
-    assert!(state.next_holder_per_commitment_point().is_some());
+    assert!(state.holder_next_per_commitment_point.is_some());
     assert!(state.received_shutdown_script.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
@@ -1851,7 +1845,7 @@ fn execute_recv_shutdown_sent_before_received_channel_ready_is_noop() {
 
     let state = fx.channel_state(&channel_id);
     assert!(!state.sent_shutdown_after_channel_ready_exchange);
-    assert!(state.received_channel_ready_point.is_some());
+    assert!(state.counterparty_channel_ready_point().is_some());
     assert!(state.received_shutdown_script.is_none());
     assert_eq!(fx.queued_len(), 1);
 }
@@ -2012,8 +2006,7 @@ fn execute_recv_channel_ready_invalid_funding_outpoint_is_noop() {
     assert!(!state.is_funding_outpoint_valid);
     assert!(!state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(state.counterparty_channel_ready_point().is_none());
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -2035,8 +2028,7 @@ fn execute_recv_channel_ready_below_minimum_depth_is_noop() {
     assert!(state.is_funding_outpoint_valid);
     assert!(!state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(state.counterparty_channel_ready_point().is_none());
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -2050,14 +2042,10 @@ fn execute_recv_channel_ready_at_minimum_depth_records_point() {
     fx.run(&recv_channel_ready_program(6));
     assert_eq!(fx.bitcoin().mined_private_mempool, Vec::<String>::new());
 
-    // The `channel_ready` was consumed and the target's next per-commitment
-    // point is now recorded.
+    // The `channel_ready` was consumed and the target's per-commitment point
+    // for commitment number 1 is now recorded.
     let state = fx.channel_state(&funding_channel_id());
-    assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
-    );
-    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
+    assert_eq!(state.counterparty_channel_ready_point(), Some(target_pcp));
     assert_eq!(fx.queued_len(), 0);
 }
 
@@ -2087,8 +2075,7 @@ fn execute_recv_channel_ready_funding_mined_prematurely_is_noop() {
     assert!(state.is_funding_outpoint_valid);
     assert!(state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(state.counterparty_channel_ready_point().is_none());
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -2121,8 +2108,7 @@ fn execute_recv_channel_ready_invalid_signature_is_noop() {
     assert!(state.is_funding_outpoint_valid);
     assert!(!state.was_funding_mined_prematurely);
     assert!(state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(state.counterparty_channel_ready_point().is_none());
     assert_eq!(fx.queued_len(), 2);
 }
 
@@ -2145,11 +2131,7 @@ fn execute_recv_channel_ready_resend_with_new_alias() {
     fx.run(&recv_two_channel_ready_program());
 
     let state = fx.channel_state(&funding_channel_id());
-    assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
-    );
-    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
+    assert_eq!(state.counterparty_channel_ready_point(), Some(target_pcp));
     assert_eq!(fx.queued_len(), 0);
     assert_eq!(fx.channel_states().len(), 2);
 }
@@ -2263,14 +2245,10 @@ fn execute_recv_channel_ready_already_recorded_is_noop() {
     // a no-op.
     fx.run(&b.build());
 
-    // The `channel_ready` was consumed and the target's next per-commitment
-    // point is now recorded.
+    // The `channel_ready` was consumed and the target's per-commitment point
+    // for commitment number 1 is now recorded.
     let state = fx.channel_state(&funding_channel_id());
-    assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
-    );
-    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
+    assert_eq!(state.counterparty_channel_ready_point(), Some(target_pcp));
     assert!(state.funding_signed_received);
     assert_eq!(fx.queued_len(), 0);
 }

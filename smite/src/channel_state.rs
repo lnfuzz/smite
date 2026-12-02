@@ -8,7 +8,7 @@ use crate::channel_tx::{
     ChannelCommitments, ChannelConfig, CommitmentError, CommitmentState, HolderIdentity, Htlc, Side,
 };
 use bitcoin::secp256k1::PublicKey;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// A commitment update sent by one side, applied to each side's commitment in
 /// turn as commitments are signed and revoked.
@@ -75,18 +75,17 @@ pub struct ChannelState {
     /// Commitment updates not yet irrevocably committed on both sides'
     /// commitments, moved along as commitments are exchanged and revoked.
     pub commitment_updates: ChannelCommitmentUpdates,
-    /// Opener's next per-commitment point used to build its next commitment,
+    /// Holder's next per-commitment point used to build its next commitment,
     /// revealed by `channel_ready` and then each `revoke_and_ack`. `None` until
     /// known.
-    pub opener_next_per_commitment_point: Option<PublicKey>,
-    /// Acceptor's next per-commitment point used to build its next commitment,
-    /// revealed by `channel_ready` and then each `revoke_and_ack`. `None` until
-    /// known.
-    pub acceptor_next_per_commitment_point: Option<PublicKey>,
-    /// The `second_per_commitment_point` from the first received `channel_ready`,
-    /// recorded so a resend can be checked to carry the same point. `None`
-    /// until a `channel_ready` is received.
-    pub received_channel_ready_point: Option<PublicKey>,
+    pub holder_next_per_commitment_point: Option<PublicKey>,
+    /// Counterparty's revealed per-commitment points, keyed by commitment
+    /// number: 0 from its `open_channel` / `accept_channel`, 1 from its
+    /// `channel_ready`, and each later one from the `revoke_and_ack` revoking
+    /// the commitment two before it.
+    pub counterparty_per_commitment_points: HashMap<u64, PublicKey>,
+    /// Commitment number the counterparty's next `revoke_and_ack` revokes.
+    pub counterparty_next_revocation_number: u64,
     /// Whether the on-chain output at the advertised funding outpoint matches
     /// the negotiated funding script and amount.
     pub is_funding_outpoint_valid: bool,
@@ -145,7 +144,9 @@ impl ChannelCommitmentUpdates {
 }
 
 impl ChannelState {
-    /// Constructs a channel state with both next per-commitment points unknown.
+    /// Constructs a channel state with the holder's next per-commitment point
+    /// unknown, and only the counterparty's first one, from its initial
+    /// commitment, known.
     #[must_use]
     pub fn new(
         config: ChannelConfig,
@@ -155,14 +156,17 @@ impl ChannelState {
         was_funding_mined_prematurely: bool,
         sent_invalid_signature: bool,
     ) -> Self {
+        let counterparty_first_pcp = commitments
+            .state(holder.counterparty_side())
+            .per_commitment_point;
         Self {
             config,
             holder,
             commitments,
             commitment_updates: ChannelCommitmentUpdates::default(),
-            opener_next_per_commitment_point: None,
-            acceptor_next_per_commitment_point: None,
-            received_channel_ready_point: None,
+            holder_next_per_commitment_point: None,
+            counterparty_per_commitment_points: HashMap::from([(0, counterparty_first_pcp)]),
+            counterparty_next_revocation_number: 0,
             is_funding_outpoint_valid,
             was_funding_mined_prematurely,
             sent_invalid_signature,
@@ -184,39 +188,34 @@ impl ChannelState {
         self.commitments.state(self.holder.counterparty_side())
     }
 
-    /// Returns the holder's next per-commitment point.
+    /// Returns the counterparty's revealed point for `commitment_number`.
     #[must_use]
-    pub fn next_holder_per_commitment_point(&self) -> &Option<PublicKey> {
-        match self.holder.side {
-            Side::Opener => &self.opener_next_per_commitment_point,
-            Side::Acceptor => &self.acceptor_next_per_commitment_point,
-        }
+    pub fn counterparty_per_commitment_point(&self, commitment_number: u64) -> Option<PublicKey> {
+        self.counterparty_per_commitment_points
+            .get(&commitment_number)
+            .copied()
     }
 
-    /// Returns a mutable reference to the holder's next per-commitment point.
-    pub fn next_holder_per_commitment_point_mut(&mut self) -> &mut Option<PublicKey> {
-        match self.holder.side {
-            Side::Opener => &mut self.opener_next_per_commitment_point,
-            Side::Acceptor => &mut self.acceptor_next_per_commitment_point,
-        }
-    }
-
-    /// Returns the counterparty's next per-commitment point.
+    /// Returns the point revealed by the counterparty's first `channel_ready`.
     #[must_use]
-    pub fn next_counterparty_per_commitment_point(&self) -> &Option<PublicKey> {
-        match self.holder.counterparty_side() {
-            Side::Opener => &self.opener_next_per_commitment_point,
-            Side::Acceptor => &self.acceptor_next_per_commitment_point,
-        }
+    pub fn counterparty_channel_ready_point(&self) -> Option<PublicKey> {
+        self.counterparty_per_commitment_point(1)
     }
 
-    /// Returns a mutable reference to the counterparty's next per-commitment
-    /// point.
-    pub fn next_counterparty_per_commitment_point_mut(&mut self) -> &mut Option<PublicKey> {
-        match self.holder.counterparty_side() {
-            Side::Opener => &mut self.opener_next_per_commitment_point,
-            Side::Acceptor => &mut self.acceptor_next_per_commitment_point,
-        }
+    /// Returns `true` if both sides have sent `channel_ready`.
+    #[must_use]
+    pub fn is_channel_ready_exchanged(&self) -> bool {
+        let sent_channel_ready = self.holder_commitment_state().commitment_number > 0
+            || self.holder_next_per_commitment_point.is_some();
+
+        sent_channel_ready && self.counterparty_channel_ready_point().is_some()
+    }
+
+    /// Records the counterparty's `channel_ready` point, keeping the first one.
+    pub fn record_counterparty_channel_ready(&mut self, point: PublicKey) {
+        self.counterparty_per_commitment_points
+            .entry(1)
+            .or_insert(point);
     }
 
     /// Returns the update queue of the holder's commitment.
