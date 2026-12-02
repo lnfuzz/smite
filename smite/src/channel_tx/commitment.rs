@@ -54,6 +54,10 @@ pub enum CommitmentError {
     /// No in-flight HTLC matched the given id and offerer.
     #[error("htlc with the given id and offerer was not found")]
     HtlcNotFound,
+
+    /// The commitment needs its per-commitment point, which is unknown.
+    #[error("per-commitment point needed by the commitment is unknown")]
+    PerCommitmentPointUnknown,
 }
 
 /// Identifies the channel participant relative to the funding flow.
@@ -346,6 +350,37 @@ impl ChannelConfig {
             opener: new_state(Side::Opener, opener_per_commitment_point),
             acceptor: new_state(Side::Acceptor, acceptor_per_commitment_point),
         })
+    }
+
+    /// Returns whether the commitment transaction for `state` needs its
+    /// per-commitment point, i.e. has a non-dust HTLC or `to_local` output.
+    #[must_use]
+    pub fn needs_per_commitment_point(&self, state: &CommitmentState) -> bool {
+        let local_side = state.local_side;
+        let local_dust_limit = self.party(local_side).dust_limit_satoshis;
+
+        // Any non-dust HTLC output requires the per-commitment point.
+        if state.htlcs.iter().any(|htlc| {
+            !htlc.is_dust(
+                local_dust_limit,
+                state.feerate_per_kw,
+                &self.channel_type,
+                local_side,
+            )
+        }) {
+            return true;
+        }
+
+        // Calculate the commitment fee with no HTLC outputs.
+        let commitment_cost =
+            CommitmentCost::new(state.feerate_per_kw, 0, &self.channel_type).total_sat();
+        let to_local_value = match local_side {
+            Side::Opener => (state.opener_balance_msat / 1000).saturating_sub(commitment_cost),
+            Side::Acceptor => state.acceptor_balance_msat / 1000,
+        };
+
+        // The per-commitment point is needed if the `to_local` output is non-dust.
+        to_local_value >= local_dust_limit
     }
 
     /// Builds the signatures for the counterparty's commitment transaction:

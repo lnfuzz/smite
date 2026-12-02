@@ -11,6 +11,7 @@ use smite::bolt::{Message, MessageType};
 /// - `channel_ready`: `alias` if present
 /// - `shutdown`: `scriptpubkey`
 /// - `update_add_htlc`: `id`, `amount_msat`, `payment_hash`, `cltv_expiry`
+/// - `commitment_signed`: `num_htlcs`
 /// - `error`, `warning`, `tx_abort`: `data`, quoted and escaped
 #[must_use]
 pub fn describe(msg: &Message) -> String {
@@ -78,6 +79,9 @@ fn details(msg: &Message) -> Vec<String> {
             format!("payment_hash={}", hex::encode(add.payment_hash)),
             format!("cltv_expiry={}", add.cltv_expiry),
         ],
+        Message::CommitmentSigned(cs) => {
+            vec![format!("num_htlcs={}", cs.htlc_signatures.len())]
+        }
         Message::Error(e) => vec![data_field(&e.data)],
         Message::Warning(w) => vec![data_field(&w.data)],
         Message::TxAbort(a) => vec![data_field(&a.data)],
@@ -98,9 +102,10 @@ mod tests {
     use bitcoin::secp256k1::ecdsa::Signature;
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
     use smite::bolt::{
-        CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId, ChannelReady, ChannelReadyTlvs, Error,
-        FundingCreated, Message, PAYMENT_ONION_PACKET_SIZE, Ping, SHA256_HASH_SIZE, ShortChannelId,
-        Shutdown, TXID_SIZE, TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, Warning,
+        CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId, ChannelReady, ChannelReadyTlvs,
+        CommitmentSigned, CommitmentSignedTlvs, Error, FundingCreated, Message,
+        PAYMENT_ONION_PACKET_SIZE, Ping, SHA256_HASH_SIZE, ShortChannelId, Shutdown, TXID_SIZE,
+        TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, Warning,
     };
 
     const CHANNEL_ID: ChannelId = ChannelId::new([0x11; CHANNEL_ID_SIZE]);
@@ -176,6 +181,34 @@ mod tests {
                  payment_hash={}, cltv_expiry=144",
                 channel_id_hex(),
                 "33".repeat(SHA256_HASH_SIZE)
+            )
+        );
+    }
+
+    #[test]
+    fn describes_num_htlcs() {
+        let commitment_signed = |htlc_count| {
+            let signature = Signature::from_compact(&[0x00; COMPACT_SIGNATURE_SIZE])
+                .expect("zero bytes parse as a signature");
+            Message::CommitmentSigned(CommitmentSigned {
+                channel_id: CHANNEL_ID,
+                signature,
+                htlc_signatures: vec![signature; htlc_count],
+                tlvs: CommitmentSignedTlvs::default(),
+            })
+        };
+        assert_eq!(
+            describe(&commitment_signed(0)),
+            format!(
+                "commitment_signed(132): channel_id={}, num_htlcs=0",
+                channel_id_hex()
+            )
+        );
+        assert_eq!(
+            describe(&commitment_signed(2)),
+            format!(
+                "commitment_signed(132): channel_id={}, num_htlcs=2",
+                channel_id_hex()
             )
         );
     }
