@@ -27,55 +27,50 @@ impl Mutator for OperationParamMutator {
             return false;
         };
 
-        mutate_operation(&mut program.instructions[idx].operation, rng)
+        // A tweak can land on the current value (a repeated interesting value,
+        // an identity shuffle), so compare instead of trusting each tweak.
+        let op = &mut program.instructions[idx].operation;
+        let before = op.clone();
+        mutate_operation(op, rng);
+        *op != before
     }
 }
 
-/// Returns `true` if the operation was changed.
-fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
+/// Tweaks the parameter embedded in `op`, possibly back to its current value.
+fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) {
     match op {
         Operation::LoadAmount(v) | Operation::LoadHtlcId(v) => {
             *v = tweak_u64(*v, rng);
-            true
         }
         Operation::LoadShortChannelId(v) => {
             *v = tweak_short_channel_id(*v, rng);
-            true
         }
         Operation::LoadFeeratePerKw(v)
         | Operation::LoadBlockHeight(v)
         | Operation::LoadTimestamp(v)
         | Operation::LoadForwardingFee(v) => {
             *v = tweak_u32(*v, rng);
-            true
         }
         Operation::LoadU16(v) => {
             *v = tweak_u16(*v, rng);
-            true
         }
         Operation::LoadU8(v) => {
             *v = tweak_u8(*v, rng);
-            true
         }
         Operation::LoadBytes(bytes) | Operation::LoadFeatures(bytes) => {
             mutate_bytes(bytes, rng);
-            true
         }
         Operation::LoadPrivateKey(bytes) => {
             mutate_private_key(bytes, rng);
-            true
         }
         Operation::LoadChannelId(bytes) | Operation::LoadPaymentField(bytes) => {
             mutate_fixed_bytes(bytes, rng);
-            true
         }
         Operation::LoadShutdownScript(variant) => {
             mutate_shutdown_script(variant, rng);
-            true
         }
         Operation::LoadChannelType(variant) => {
             mutate_channel_type(variant, rng);
-            true
         }
         Operation::MineBlocks(v) => {
             // Limit the number of mined blocks to keep execution times low.
@@ -85,7 +80,6 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
             // MineBlocks(200): 359ms
             // MineBlocks(255): 468ms
             *v = rng.random_range(1..=16);
-            true
         }
         Operation::ExtractAcceptChannel(field) => mutate_extract_field(field, rng),
         Operation::ExtractInvoice(field) => mutate_extract_field(field, rng),
@@ -97,13 +91,11 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
             } else {
                 mutate_fixed_bytes(alias, rng);
             }
-            true
         }
         Operation::SendChannelReady { include_alias } => {
             // Toggle the SCID alias TLV. Flipping always changes the value;
             // a random bool could repeat it and waste the mutation.
             *include_alias = !*include_alias;
-            true
         }
 
         // Non-mutable variants. Reaching here means `is_param_mutable` and this
@@ -437,9 +429,8 @@ fn mutate_shutdown_script_bytes(variant: &mut ShutdownScriptVariant, rng: &mut i
     true
 }
 
-/// Returns `true` if the field was swapped, `false` if no same-type alternative
-/// field exists.
-fn mutate_extract_field<F: ExtractField>(field: &mut F, rng: &mut impl Rng) -> bool {
+/// Swaps to another field with the same output type, if one exists.
+fn mutate_extract_field<F: ExtractField>(field: &mut F, rng: &mut impl Rng) {
     // Only swap to fields with the same output type to preserve program validity.
     let target_type = field.output_type();
     let Some(new_field) = F::ALL
@@ -448,10 +439,9 @@ fn mutate_extract_field<F: ExtractField>(field: &mut F, rng: &mut impl Rng) -> b
         .filter(|f| f.output_type() == target_type && f != field)
         .choose(rng)
     else {
-        return false;
+        return;
     };
     *field = new_field;
-    true
 }
 
 // -- Interesting boundary values --
