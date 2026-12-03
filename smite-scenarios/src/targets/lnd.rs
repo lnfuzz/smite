@@ -65,38 +65,29 @@ impl LndConfig {
 pub struct LndRpc {
     /// LND REST port, served over plain HTTP.
     rest_port: u16,
-    /// Hex-encoded macaroon authorizing REST calls.
-    macaroon: String,
     /// Read/write timeout for each call.
     timeout: Duration,
 }
 
 impl LndRpc {
-    /// Creates an RPC handle for the LND REST API on `rest_port`, authorized
-    /// by the hex-encoded `macaroon`, with `timeout` bounding the connect and
-    /// each read and write of every call.
-    fn new(rest_port: u16, macaroon: String, timeout: Duration) -> Self {
-        Self {
-            rest_port,
-            macaroon,
-            timeout,
-        }
+    /// Creates an RPC handle for the LND REST API on `rest_port`, with
+    /// `timeout` bounding the connect and each read and write of every call.
+    fn new(rest_port: u16, timeout: Duration) -> Self {
+        Self { rest_port, timeout }
     }
 
-    /// Calls the LND REST `endpoint` with the given HTTP method and JSON body,
-    /// authorized by the macaroon.
+    /// Calls the LND REST `endpoint` with the given HTTP method and JSON body.
     fn run(
         &self,
         http_method: &str,
         endpoint: &str,
         body: &str,
     ) -> Result<serde_json::Value, RpcError> {
-        let headers = [("Grpc-Metadata-macaroon", self.macaroon.as_str())];
         http_request(
             http_method,
             self.rest_port,
             &format!("/v1/{endpoint}"),
-            &headers,
+            &[],
             body,
             self.timeout,
         )
@@ -137,7 +128,6 @@ pub struct LndTarget {
     addr: SocketAddr,
     bitcoin_cli: BitcoinCli,
     rest_port: u16,
-    macaroon: String,
     #[allow(dead_code)] // TempDir auto-cleans on drop
     temp_dir: Option<tempfile::TempDir>,
 }
@@ -179,6 +169,8 @@ impl LndTarget {
             .arg(format!("--restlisten=127.0.0.1:{}", config.lnd_rest_port))
             // Serve REST over plain HTTP so the RPC handle needs no TLS client.
             .arg("--no-rest-tls")
+            // Disable macaroon auth so the RPC handle needs no credentials.
+            .arg("--no-macaroons")
             // LND only advertises `option_scid_alias` when asked to. Without
             // it LND ignores the aliases we send in `channel_ready`.
             .arg("--protocol.option-scid-alias")
@@ -201,7 +193,7 @@ impl LndTarget {
             if !lnd.is_running() {
                 return Err(TargetError::StartFailed("lnd exited during startup".into()));
             }
-            if let Ok((pubkey, blockheight, synced_to_chain)) = Self::query_info(config, lnd_dir) {
+            if let Ok((pubkey, blockheight, synced_to_chain)) = Self::query_info(config) {
                 if blockheight >= bitcoind::INITIAL_BLOCKS && synced_to_chain {
                     log::info!("lnd synced (blockheight={blockheight})");
                     return Ok((lnd, pubkey));
@@ -218,10 +210,7 @@ impl LndTarget {
 
     /// Queries LND's identity public key and blockheight via getinfo, failing
     /// until LND's RPC server is active.
-    fn query_info(
-        config: &LndConfig,
-        lnd_dir: &Path,
-    ) -> Result<(secp256k1::PublicKey, u64, bool), TargetError> {
+    fn query_info(config: &LndConfig) -> Result<(secp256k1::PublicKey, u64, bool), TargetError> {
         #[derive(Deserialize)]
         struct GetStateResponse {
             state: String,
@@ -235,21 +224,13 @@ impl LndTarget {
         }
 
         // LND rejects getinfo until its RPC server is active, and http_request
-        // panics on rejections, so check the state first. The state endpoint
-        // needs no macaroon, and macaroons may not exist yet.
-        let state_rpc = LndRpc::new(config.lnd_rest_port, String::new(), SETUP_RPC_TIMEOUT);
-        let GetStateResponse { state } = Self::rpc_json(&state_rpc, "state")?;
+        // panics on rejections, so check the state first.
+        let rpc = LndRpc::new(config.lnd_rest_port, SETUP_RPC_TIMEOUT);
+        let GetStateResponse { state } = Self::rpc_json(&rpc, "state")?;
         if !matches!(state.as_str(), "RPC_ACTIVE" | "SERVER_ACTIVE") {
             return Err(TargetError::StartFailed("lnd RPC not active yet".into()));
         }
 
-        let rpc = LndRpc::new(
-            config.lnd_rest_port,
-            hex::encode(fs::read(
-                lnd_dir.join("data/chain/bitcoin/regtest/readonly.macaroon"),
-            )?),
-            SETUP_RPC_TIMEOUT,
-        );
         // NOTE: getinfo is currently just under LND's 2048-byte chunked
         // encoding threshold, which http_request does not support. Revisit
         // this once it grows past that.
@@ -324,11 +305,8 @@ impl Target for LndTarget {
         let (bitcoind, bitcoin_cli) = bitcoind::start(&config.bitcoind_config(), &data_path)?;
         let lnd_dir = data_path.join("lnd");
         let (lnd, pubkey) = Self::start_lnd(&config, &lnd_dir)?;
-        let macaroon = hex::encode(fs::read(
-            lnd_dir.join("data/chain/bitcoin/regtest/invoice.macaroon"),
-        )?);
         Self::fund_wallet(
-            &LndRpc::new(config.lnd_rest_port, macaroon.clone(), SETUP_RPC_TIMEOUT),
+            &LndRpc::new(config.lnd_rest_port, SETUP_RPC_TIMEOUT),
             &bitcoin_cli,
         )?;
         let addr = SocketAddr::from(([127, 0, 0, 1], config.lnd_p2p_port));
@@ -342,7 +320,6 @@ impl Target for LndTarget {
             addr,
             bitcoin_cli,
             rest_port: config.lnd_rest_port,
-            macaroon,
             temp_dir,
         })
     }
@@ -356,7 +333,7 @@ impl Target for LndTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        LndRpc::new(self.rest_port, self.macaroon.clone(), FUZZ_RPC_TIMEOUT)
+        LndRpc::new(self.rest_port, FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {
