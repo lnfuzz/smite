@@ -12,6 +12,7 @@ pub use eclair::{EclairConfig, EclairRpc, EclairTarget};
 pub use ldk::{LdkConfig, LdkRpc, LdkTarget};
 pub use lnd::{LndConfig, LndRpc, LndTarget};
 use smite::bitcoin::BitcoinCli;
+use smite::rpc::RpcError;
 use smite::scenarios::TargetError;
 
 use bitcoin::secp256k1;
@@ -46,9 +47,12 @@ pub trait TargetRpc {
     /// Notifies the target of newly mined blocks so it updates its chain view.
     fn chain_sync(&mut self);
 
-    /// Creates an any-amount BOLT 11 invoice and returns its encoded string, or
-    /// `None` if the target is unreachable.
-    fn create_invoice(&mut self) -> Option<String>;
+    /// Creates an any-amount BOLT 11 invoice and returns its encoded string.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`RpcError`] if the call fails to complete.
+    fn create_invoice(&mut self) -> Result<String, RpcError>;
 }
 
 /// A Lightning implementation that can be fuzzed.

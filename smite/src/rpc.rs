@@ -1,7 +1,7 @@
 //! Clients for target node RPC (JSON-RPC over Unix socket, JSON over HTTP).
 //!
-//! An unreachable target is returned as an [`io::Error`]. Any other failure
-//! means the call itself is wrong and panics.
+//! A call that fails to complete is returned as an [`RpcError`]. Any other
+//! failure means the call itself is wrong and panics.
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -13,14 +13,62 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Read/write timeout for RPC I/O, so a hung target cannot block forever.
+///
+/// To determine the timeout value, we measured target response times to invoice
+/// creation within the Nyx VM while running fuzzing campaigns that saturated
+/// all CPU cores. The *median* and *maximum* response times observed were:
+/// - LDK: 1ms median; 11ms maximum
+/// - LND: 7ms median; 91ms maximum
+/// - CLN: 6ms median; 52ms maximum
+/// - Eclair: 412ms median; 852ms maximum
+///
+/// Thus a timeout of 1s stays above the slowest observed response time, and
+/// typical response times are well below it.
+///
+/// TODO: Once HTLC/commitment operations are supported, measure response times
+/// with programs that exercise invoice resolution and increase timeout if
+/// needed.
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Passes through errors caused by an unreachable target.
+/// A target RPC call failed: the connection failed, or the response timed out
+/// or was cut short.
+///
+/// This may be a symptom of the target having crashed/hanged, or an RPC
+/// failure of its own. Callers tell the two apart by checking the target's
+/// liveness.
+#[derive(Debug, thiserror::Error)]
+#[error("{request} failed: {source}")]
+pub struct RpcError {
+    /// The RPC method or HTTP path of the failed call.
+    request: String,
+    /// The I/O error that stopped the call.
+    #[source]
+    source: io::Error,
+}
+
+impl RpcError {
+    /// Creates an error for the call to `request` that failed with `source`.
+    #[must_use]
+    pub fn new(request: &str, source: io::Error) -> Self {
+        Self {
+            request: request.to_owned(),
+            source,
+        }
+    }
+
+    /// Returns the kind of the I/O error that stopped the call.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.source.kind()
+    }
+}
+
+/// Passes through I/O errors that mean the call failed to complete.
 ///
 /// # Panics
 ///
 /// Panics on any other error, i.e., a malformed request or response.
-fn unreachable(e: io::Error, request: &str) -> io::Error {
+fn call_failed(e: io::Error, request: &str) -> RpcError {
     match e.kind() {
         ErrorKind::ConnectionRefused
         | ErrorKind::ConnectionReset
@@ -28,7 +76,7 @@ fn unreachable(e: io::Error, request: &str) -> io::Error {
         | ErrorKind::BrokenPipe
         | ErrorKind::WouldBlock
         | ErrorKind::TimedOut
-        | ErrorKind::UnexpectedEof => e,
+        | ErrorKind::UnexpectedEof => RpcError::new(request, e),
         _ => panic!("malformed {request} request or response: {e}"),
     }
 }
@@ -38,14 +86,14 @@ fn unreachable(e: io::Error, request: &str) -> io::Error {
 ///
 /// # Errors
 ///
-/// Returns an error if the target is unreachable: the connection fails, or the
-/// response times out or is cut short.
+/// Returns an [`RpcError`] if the call fails to complete: the connection fails,
+/// or the response times out or is cut short.
 ///
 /// # Panics
 ///
 /// - If `params` cannot be serialized or the response is not valid JSON-RPC.
 /// - If the target answers with a JSON-RPC `error`.
-pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> io::Result<Value> {
+pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<Value, RpcError> {
     /// A JSON-RPC response from target. `jsonrpc` and `id` are echoed
     /// back but unused, and exactly one of `result` or `error` is set.
     #[derive(Deserialize)]
@@ -84,7 +132,7 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> io::Resu
                 )
             })
     })()
-    .map_err(|e| unreachable(e, method))?;
+    .map_err(|e| call_failed(e, method))?;
 
     if let Some(error) = response.error {
         panic!("target rejected {method}: {error}");
@@ -98,14 +146,19 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> io::Resu
 ///
 /// # Errors
 ///
-/// Returns an error if the target is unreachable: the connection fails, or the
-/// response times out or is cut short.
+/// Returns an [`RpcError`] if the call fails to complete: the connection fails,
+/// or the response times out or is cut short.
 ///
 /// # Panics
 ///
 /// - If the response lacks a valid `Content-Length` or its body is not valid JSON.
 /// - If the response status code is missing or not 2xx.
-pub fn http_post(port: u16, path: &str, headers: &[(&str, &str)], body: &str) -> io::Result<Value> {
+pub fn http_post(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Result<Value, RpcError> {
     let (status, response) = (|| -> io::Result<(String, Vec<u8>)> {
         // Connect to target's HTTP port.
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -149,7 +202,7 @@ pub fn http_post(port: u16, path: &str, headers: &[(&str, &str)], body: &str) ->
 
         Ok((status, response))
     })()
-    .map_err(|e| unreachable(e, path))?;
+    .map_err(|e| call_failed(e, path))?;
 
     // Check status after reading the body to surface rejections as panics.
     assert!(

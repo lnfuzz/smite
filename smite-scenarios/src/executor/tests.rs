@@ -15,6 +15,7 @@ use smite::invoice::InvoiceError;
 use smite_ir::Instruction;
 use smite_ir::builder::ProgramBuilder;
 use smite_ir::operation::ShutdownScriptVariant;
+use std::io::ErrorKind;
 
 // -- execute() tests --
 
@@ -1478,6 +1479,15 @@ fn execute_create_invoice_rejects_invalid_invoice() {
         ExecuteError::Violation(Violation::InvalidInvoice(invoice, InvoiceError::UnexpectedHrp(_)))
             if invoice == bolt11
     ));
+}
+
+#[test]
+fn execute_create_invoice_rpc_timeout() {
+    let mut b = ProgramBuilder::new();
+    b.append(Operation::CreateInvoice, &[]);
+
+    let err = Fixture::new().with_rpc_timeout().run_err(&b.build());
+    assert!(matches!(err, ExecuteError::Rpc(e) if e.kind() == ErrorKind::WouldBlock));
 }
 
 #[test]

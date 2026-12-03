@@ -1,7 +1,6 @@
 //! LND target implementation.
 
 use std::fs;
-use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,7 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::http_post;
+use smite::rpc::{RpcError, http_post};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -73,7 +72,7 @@ pub struct LndRpc {
 impl LndRpc {
     /// Calls an LND REST method with a JSON body, authorized by the invoice
     /// macaroon.
-    fn run(&self, method: &str, body: &str) -> io::Result<serde_json::Value> {
+    fn run(&self, method: &str, body: &str) -> Result<serde_json::Value, RpcError> {
         let headers = [("Grpc-Metadata-macaroon", self.macaroon.as_str())];
         http_post(self.rest_port, &format!("/v1/{method}"), &headers, body)
     }
@@ -90,19 +89,14 @@ impl TargetRpc for LndRpc {
     ///
     /// - If LND answers with an error, which means the call itself is at fault
     ///   rather than the target having crashed/hanged.
-    fn create_invoice(&mut self) -> Option<String> {
+    fn create_invoice(&mut self) -> Result<String, RpcError> {
         // LND accepts an empty request, and omitting value makes the invoice
         // any-amount.
-        let result = self
-            .run("invoices", "{}")
-            .inspect_err(|e| log::warn!("invoices could not reach lnd: {e}"))
-            .ok()?;
-        Some(
-            result["payment_request"]
-                .as_str()
-                .expect("valid bolt11 invoice")
-                .to_owned(),
-        )
+        let result = self.run("invoices", "{}")?;
+        Ok(result["payment_request"]
+            .as_str()
+            .expect("valid bolt11 invoice")
+            .to_owned())
     }
 }
 

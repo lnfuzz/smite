@@ -211,6 +211,10 @@ pub enum ExecuteError {
     #[error("connection: {0}")]
     Connection(#[from] smite::noise::ConnectionError),
 
+    /// A target RPC call failed.
+    #[error("rpc: {0}")]
+    Rpc(#[from] smite::rpc::RpcError),
+
     /// Failed to decode a received message.
     #[error("decode: {0}")]
     Decode(#[from] smite::bolt::BoltError),
@@ -316,6 +320,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// Returns an error when:
     /// - a connection/send/receive operation fails
+    /// - a target RPC call fails
     /// - a received message fails to decode
     /// - the target sends an unexpected message type
     /// - wallet funds are insufficient to perform a channel operation
@@ -644,11 +649,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 }
 
                 Operation::CreateInvoice => {
-                    // An unreachable target has already crashed/hanged, which
-                    // check_alive/ping-pong reports at the end.
-                    let bolt11 = self.rpc.create_invoice().ok_or_else(|| {
-                        ConnectionError::Io(std::io::ErrorKind::NotConnected.into())
-                    })?;
+                    let bolt11 = self.rpc.create_invoice()?;
                     log::debug!("[{:?}] CreateInvoice: bolt11={}", start.elapsed(), bolt11);
                     let invoice = Invoice::decode(&bolt11)
                         .map_err(|e| Violation::InvalidInvoice(bolt11, e))?;

@@ -159,6 +159,8 @@ pub struct MockTargetRpc {
     pub chain_syncs: usize,
     /// Invoice `create_invoice` returns instead of [`SAMPLE_INVOICE`].
     invoice: Option<&'static str>,
+    /// Whether `create_invoice` times out.
+    rpc_timeout: bool,
 }
 
 impl TargetRpc for MockTargetRpc {
@@ -166,8 +168,15 @@ impl TargetRpc for MockTargetRpc {
         self.chain_syncs += 1;
     }
 
-    fn create_invoice(&mut self) -> Option<String> {
-        Some(self.invoice.unwrap_or(SAMPLE_INVOICE).to_owned())
+    fn create_invoice(&mut self) -> Result<String, smite::rpc::RpcError> {
+        if self.rpc_timeout {
+            // A socket read timeout surfaces as `WouldBlock`.
+            return Err(smite::rpc::RpcError::new(
+                "invoice",
+                std::io::ErrorKind::WouldBlock.into(),
+            ));
+        }
+        Ok(self.invoice.unwrap_or(SAMPLE_INVOICE).to_owned())
     }
 }
 
@@ -206,6 +215,12 @@ impl Fixture {
     /// [`SAMPLE_INVOICE`].
     pub fn with_invoice(mut self, bolt11: &'static str) -> Self {
         self.executor.rpc.invoice = Some(bolt11);
+        self
+    }
+
+    /// Makes `create_invoice` time out.
+    pub fn with_rpc_timeout(mut self) -> Self {
+        self.executor.rpc.rpc_timeout = true;
         self
     }
 

@@ -4,7 +4,7 @@
 //! memory.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +13,7 @@ use std::time::Duration;
 use bitcoin::secp256k1;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::unix_rpc;
+use smite::rpc::{RpcError, unix_rpc};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -62,7 +62,11 @@ pub struct LdkRpc {
 
 impl LdkRpc {
     /// Calls a wrapper JSON-RPC method over its Unix socket.
-    fn run(&self, method: &str, params: impl serde::Serialize) -> io::Result<serde_json::Value> {
+    fn run(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+    ) -> Result<serde_json::Value, RpcError> {
         unix_rpc(&self.rpc_socket, method, params)
     }
 }
@@ -77,10 +81,10 @@ impl TargetRpc for LdkRpc {
     ///   at fault rather than the target having crashed/hanged.
     fn chain_sync(&mut self) {
         if let Err(e) = self.run("sync_wallets", serde_json::json!({})) {
-            // The wrapper is unreachable, indicating that LDK has already
-            // crashed/hanged, check_alive/ping-pong will report the crash/hang
-            // at the end.
-            log::warn!("sync_wallets could not reach ldk: {e}");
+            // The call to the wrapper failed, possibly because LDK has
+            // crashed/hanged, which check_alive/ping-pong will report at the
+            // end.
+            log::warn!("sync_wallets to ldk failed: {e}");
         }
     }
 
@@ -90,17 +94,12 @@ impl TargetRpc for LdkRpc {
     ///
     /// - If the wrapper answers with an error, which means the call itself is
     ///   at fault rather than the target having crashed/hanged.
-    fn create_invoice(&mut self) -> Option<String> {
-        let result = self
-            .run("receive_variable_amount", serde_json::json!({}))
-            .inspect_err(|e| log::warn!("receive_variable_amount could not reach ldk: {e}"))
-            .ok()?;
-        Some(
-            result["bolt11"]
-                .as_str()
-                .expect("valid bolt11 invoice")
-                .to_owned(),
-        )
+    fn create_invoice(&mut self) -> Result<String, RpcError> {
+        let result = self.run("receive_variable_amount", serde_json::json!({}))?;
+        Ok(result["bolt11"]
+            .as_str()
+            .expect("valid bolt11 invoice")
+            .to_owned())
     }
 }
 
