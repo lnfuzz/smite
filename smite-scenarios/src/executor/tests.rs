@@ -1,5 +1,6 @@
 mod harness;
 mod programs;
+mod smoke;
 
 use super::*;
 use bitcoin::Amount;

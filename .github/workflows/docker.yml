@@ -28,5 +28,15 @@ jobs:
           context: .
           file: workloads/${{ matrix.target }}/Dockerfile
           build-args: SCENARIO=ir
+          load: true
+          tags: smite-${{ matrix.target }}-ir
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Smoke test
+        timeout-minutes: 10
+        run: cargo test -p smite-scenarios --lib -- --ignored smoke::${{ matrix.target }}
