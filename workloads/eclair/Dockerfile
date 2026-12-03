@@ -2,8 +2,8 @@
 FROM eclipse-temurin:21 AS builder
 
 # Build arguments
-ARG ECLAIR_VERSION=v0.14.6
-ARG BITCOIN_VERSION=31.2
+ARG ECLAIR_VERSION=v0.14.7
+ARG BITCOIN_VERSION=31.3
 
 # Install build dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \

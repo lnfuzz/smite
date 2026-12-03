@@ -382,11 +382,6 @@ impl Target for ClnTarget {
 
     /// Known violations suppressed until fixed upstream:
     ///
-    /// - CLN currently allows `dust_limit_satoshis` values below 354 during
-    ///   `open_channel` negotiation. These values should be rejected early, as
-    ///   required by BOLT 2.
-    ///   See: <https://github.com/ElementsProject/lightning/issues/9403>
-    ///
     /// - CLN currently allows both initial commitment balances to be at or
     ///   below `channel_reserve_satoshis` during `open_channel` negotiation.
     ///   These values should be rejected early, as required by BOLT 2.
@@ -407,18 +402,8 @@ impl Target for ClnTarget {
     ///   on a channel that is to be announced, which BOLT 2 forbids the opener
     ///   from sending.
     ///   See: <https://github.com/ElementsProject/lightning/issues/9444>
-    ///
-    /// - CLN currently allows an unreasonably large `dust_limit_satoshis`
-    ///   during `open_channel` negotiation, leaving too much of the channel
-    ///   balance unenforceable on-chain. BOLT 2 allows the receiver fail the
-    ///   channel if it considers `dust_limit_satoshis` too large. A fix is in
-    ///   progress upstream.
     fn known_violations() -> &'static [&'static [&'static str]] {
         &[
-            &[
-                "accepted invalid open_channel: dust_limit_satoshis",
-                "is below the minimum of 354 sat",
-            ],
             &["accepted invalid open_channel: neither side exceeds channel reserve"],
             &["invalid accept_channel: neither side exceeds channel reserve"],
             &[
@@ -432,10 +417,6 @@ impl Target for ClnTarget {
             &["invalid accept_channel: dust_limit_satoshis 546 exceeds channel_reserve_satoshis"],
             &[
                 "accepted invalid open_channel: option_scid_alias requires the channel to be private",
-            ],
-            &[
-                "accepted invalid open_channel: dust_limit_satoshis",
-                "exceeds the maximum of 10000 sat",
             ],
         ]
     }
