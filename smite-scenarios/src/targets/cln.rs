@@ -9,7 +9,6 @@
 //! This means checking lightningd's liveness is sufficient for crash detection.
 
 use std::fs;
-use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,7 +19,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::unix_rpc;
+use smite::rpc::{RpcError, unix_rpc};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -70,7 +69,11 @@ impl ClnRpc {
     }
 
     /// Calls a lightningd JSON-RPC method over its Unix socket.
-    fn run(&self, method: &str, params: impl serde::Serialize) -> io::Result<serde_json::Value> {
+    fn run(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+    ) -> Result<serde_json::Value, RpcError> {
         unix_rpc(&self.rpc_socket, method, params)
     }
 }
@@ -85,10 +88,10 @@ impl TargetRpc for ClnRpc {
     ///   fault rather than the target having crashed/hanged.
     fn chain_sync(&mut self) {
         if let Err(e) = self.run("syncblocks", serde_json::json!({})) {
-            // lightningd is unreachable, indicating that CLN has already
-            // crashed/hanged, check_alive/ping-pong will report the crash/hang
-            // at the end.
-            log::warn!("syncblocks could not reach lightningd: {e}");
+            // The call to lightningd failed, possibly because CLN has
+            // crashed/hanged, which check_alive/ping-pong will report at the
+            // end.
+            log::warn!("syncblocks to lightningd failed: {e}");
         }
     }
 
@@ -98,7 +101,7 @@ impl TargetRpc for ClnRpc {
     ///
     /// - If lightningd answers with an error, which means the call itself is at
     ///   fault rather than the target having crashed/hanged.
-    fn create_invoice(&mut self) -> Option<String> {
+    fn create_invoice(&mut self) -> Result<String, RpcError> {
         // lightningd rejects duplicate labels, so label each invoice with a
         // nanosecond timestamp, which never repeats across sequential calls.
         let now = SystemTime::now()
@@ -109,16 +112,11 @@ impl TargetRpc for ClnRpc {
             "label": now.as_nanos(),
             "description": "smite",
         });
-        let result = self
-            .run("invoice", params)
-            .inspect_err(|e| log::warn!("invoice could not reach lightningd: {e}"))
-            .ok()?;
-        Some(
-            result["bolt11"]
-                .as_str()
-                .expect("valid bolt11 invoice")
-                .to_owned(),
-        )
+        let result = self.run("invoice", params)?;
+        Ok(result["bolt11"]
+            .as_str()
+            .expect("valid bolt11 invoice")
+            .to_owned())
     }
 }
 

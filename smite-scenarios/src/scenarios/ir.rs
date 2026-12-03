@@ -64,6 +64,9 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
         // service this connection any further. See `is_known_parked_error`.
         let mut parked = false;
 
+        // Set when a target RPC call failed.
+        let mut rpc_error = None;
+
         match self.executor.execute(&program, start) {
             Ok(()) => {
                 log::debug!("[{:?}] Program executed successfully", start.elapsed());
@@ -73,6 +76,12 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
                 // input. check_alive below is the authority on whether that's a
                 // crash.
                 log::debug!("[{:?}] execute connection error: {e}", start.elapsed());
+            }
+            Err(ExecuteError::Rpc(e)) => {
+                // The target's RPC side failed. Whether that's a bug of its
+                // own or a symptom of a crash/hang is decided below.
+                log::debug!("[{:?}] execute rpc error: {e}", start.elapsed());
+                rpc_error = Some(e);
             }
             Err(e @ ExecuteError::UnexpectedMessage { .. }) => {
                 // Target replied with an unexpected message type (often
@@ -142,6 +151,12 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
         if let Err(e) = self.target.check_alive() {
             log::debug!("[{:?}] check_alive: {e}", start.elapsed());
             return ScenarioResult::Fail(Violation::Crashed.to_string());
+        }
+
+        // The target neither crashed nor hanged, yet its RPC call failed, so
+        // the failure is an issue on the target side.
+        if let Some(e) = rpc_error {
+            return ScenarioResult::Fail(format!("rpc error: {e}"));
         }
 
         ScenarioResult::Ok
