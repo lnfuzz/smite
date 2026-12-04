@@ -27,6 +27,7 @@ use smite::oracles::{
 use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
 
+use super::message_log::{describe, describe_encoded};
 use super::targets::TargetRpc;
 use smite_ir::operation::{AcceptChannelField, InvoiceField};
 use smite_ir::{Operation, Program, Variable, VariableType};
@@ -653,8 +654,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// Returns any error from sending the message.
     fn send(&mut self, msg: &[u8], start: std::time::Instant) -> Result<(), ExecuteError> {
-        let ty = encoded_message_type(msg);
-        log::debug!("[{:?}] sending {ty}", start.elapsed());
+        log::debug!("[{:?}] sending {}", start.elapsed(), describe_encoded(msg));
         self.conn.send_message(msg)?;
         Ok(())
     }
@@ -706,7 +706,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     fn handle_implicit(&mut self, msg: &Message) -> Result<bool, ExecuteError> {
         match msg {
             Message::ChannelReady(cr) => {
-                log::debug!("received channel_ready on {}", cr.channel_id);
                 let channel = self.channel_states.get(&cr.channel_id);
                 // TODO: Both lookups below call `getrawtransaction`. Returning
                 // confirmations alongside the block position would save one RPC.
@@ -1325,14 +1324,6 @@ fn build_channel_update(variables: &[Option<Variable>], inputs: &[usize]) -> Cha
     cu
 }
 
-/// Returns the type of an encoded message, from its 2-byte type prefix.
-fn encoded_message_type(msg: &[u8]) -> MessageType {
-    let ty = msg
-        .first_chunk::<2>()
-        .expect("encoded message has a 2-byte type prefix");
-    MessageType::from_u16(u16::from_be_bytes(*ty))
-}
-
 /// Receives the next message of interest, auto-responding to pings and skipping
 /// unknown odd-type and gossip messages. Every message but a ping is logged as
 /// `received`, timed from `start`.
@@ -1360,7 +1351,7 @@ fn recv_non_ping(
             conn.send_message(&pong)?;
             continue;
         }
-        log::debug!("[{:?}] received {msg}", start.elapsed());
+        log::debug!("[{:?}] received {}", start.elapsed(), describe(&msg));
         match msg {
             // Skip unknown odd-type messages.
             //

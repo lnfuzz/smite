@@ -6,5 +6,6 @@
 //! - Per-target binaries in `src/bin/`
 
 pub mod executor;
+mod message_log;
 pub mod scenarios;
 pub mod targets;
