@@ -87,6 +87,23 @@ fi
 
 echo "Found $INPUT_COUNT input files in corpus"
 
+# Directory name for an input's data. AFL++ names contain ':' and ',', which
+# break docker's -v syntax and the comma-separated directory list that LND's
+# merge passes to go tool covdata.
+dir_name() {
+    local name="${1//:/_}"
+    echo "${name//,/_}"
+}
+
+# Inputs whose names differ only in ':' and ',' would share a directory.
+DUPLICATES=$(find "$CORPUS_DIR" -maxdepth 1 -type f -printf '%f\n' |
+    while read -r name; do dir_name "$name"; done | sort | uniq -d)
+if [ -n "$DUPLICATES" ]; then
+    echo "Error: inputs share a directory name after replacing ':' and ',':"
+    echo "$DUPLICATES"
+    exit 1
+fi
+
 # If docker runs as root, we need to set the --user flag to ensure the created
 # coverage report is accessible to the current user. For rootless docker, the
 # --user flag is unnecessary and causes permission issues.
@@ -125,16 +142,17 @@ mkdir -p "$OUTPUT_DIR/covdata"
 # input to detect truncated files in subsequent runs.
 MIN_COV_SIZE=0
 
-# Runs a single corpus input through the scenario and collects coverage data.
+# Runs a single corpus input through the scenario and collects coverage data
+# in covdata/<name>, where <name> is the input's dir_name.
 #
 # Note: We mount the entire corpus directory because AFL++ filenames contain
 # colons (e.g., id:000000,time:0) which conflict with Docker's -v syntax. Also
 # each input gets its own coverage subdirectory to avoid filename collisions
 # (CLN produces multiple profraw files per run for its subdaemon processes).
 run_input() {
-    local i="$1"
-    local input_name="$2"
-    local covdir="$OUTPUT_DIR/covdata/input-$i"
+    local input_name="$1"
+    local covdir
+    covdir="$OUTPUT_DIR/covdata/$(dir_name "$input_name")"
     local max_retries=3
 
     for ((attempt=0; attempt<max_retries; attempt++)); do
@@ -169,7 +187,7 @@ run_input() {
         sleep $((attempt + 1))
     done
 
-    echo "Warning: input-$i ($input_name) coverage may be incomplete after $max_retries attempts" >&2
+    echo "Warning: $input_name coverage may be incomplete after $max_retries attempts" >&2
 }
 
 # Run first input to verify the Docker image works (and for LND, establish
@@ -181,16 +199,17 @@ if [ -z "$FIRST_INPUT" ]; then
     exit 1
 fi
 FIRST_NAME=$(basename "$FIRST_INPUT")
-run_input 0 "$FIRST_NAME"
+FIRST_COVDIR="$OUTPUT_DIR/covdata/$(dir_name "$FIRST_NAME")"
+run_input "$FIRST_NAME"
 
-if [ -z "$(ls -A "$OUTPUT_DIR/covdata/input-0" 2>/dev/null)" ]; then
+if [ -z "$(ls -A "$FIRST_COVDIR" 2>/dev/null)" ]; then
     echo "Error: First input produced no coverage data"
     exit 1
 fi
 
 if [ "$TARGET" = "lnd" ]; then
     # Establish baseline file size for truncation detection
-    BASELINE_FILE=$(ls "$OUTPUT_DIR/covdata/input-0"/covcounters.* 2>/dev/null | head -1)
+    BASELINE_FILE=$(ls "$FIRST_COVDIR"/covcounters.* 2>/dev/null | head -1)
     BASELINE_SIZE=$(stat -c%s "$BASELINE_FILE")
     MIN_COV_SIZE=$((BASELINE_SIZE - 1000))
     echo "Baseline coverage file size: $BASELINE_SIZE bytes (min threshold: $MIN_COV_SIZE)"
@@ -213,7 +232,7 @@ for input in "$CORPUS_DIR"/*; do
     fi
 
     # Run in background
-    run_input "$i" "$INPUT_NAME" &
+    run_input "$INPUT_NAME" &
     active_jobs=$((active_jobs + 1))
     i=$((i + 1))
 
