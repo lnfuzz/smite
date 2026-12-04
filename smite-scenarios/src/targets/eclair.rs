@@ -14,7 +14,7 @@ use bitcoin::secp256k1;
 use serde::Deserialize;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, http_post};
+use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -77,16 +77,31 @@ impl EclairConfig {
 pub struct EclairRpc {
     /// Eclair REST API port.
     api_port: u16,
+    /// Read/write timeout for each call.
+    timeout: Duration,
 }
 
 impl EclairRpc {
-    /// Calls an Eclair REST method with a form-encoded body.
-    fn run(&self, method: &str, form: &str) -> Result<serde_json::Value, RpcError> {
+    /// Creates an RPC handle for the Eclair REST API on `api_port`, with
+    /// `timeout` bounding the connect and each read and write of every call.
+    fn new(api_port: u16, timeout: Duration) -> Self {
+        Self { api_port, timeout }
+    }
+
+    /// Calls the Eclair REST `endpoint` as a POST with a form-encoded body.
+    fn run(&self, endpoint: &str, form: &str) -> Result<serde_json::Value, RpcError> {
         let headers = [
             ("Authorization", API_AUTHORIZATION),
             ("Content-Type", "application/x-www-form-urlencoded"),
         ];
-        http_post(self.api_port, &format!("/{method}"), &headers, form)
+        http_request(
+            "POST",
+            self.api_port,
+            &format!("/{endpoint}"),
+            &headers,
+            form,
+            self.timeout,
+        )
     }
 }
 
@@ -212,7 +227,7 @@ impl EclairTarget {
         ))
     }
 
-    /// Queries Eclair's identity public key and block height via the REST API.
+    /// Queries Eclair's identity public key and block height via getinfo.
     fn query_info(config: &EclairConfig) -> Result<(secp256k1::PublicKey, u64), TargetError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -221,24 +236,11 @@ impl EclairTarget {
             block_height: u64,
         }
 
-        let output = Command::new("curl")
-            .arg("-s")
-            .arg("-X")
-            .arg("POST")
-            .arg("-u")
-            .arg(format!(":{API_PASSWORD}"))
-            .arg(format!(
-                "http://127.0.0.1:{}/getinfo",
-                config.eclair_api_port
-            ))
-            .output()?;
-
-        if !output.status.success() || output.stdout.is_empty() {
-            return Err(TargetError::StartFailed("curl getinfo failed".into()));
-        }
-
-        let info: GetInfoResponse = serde_json::from_slice(&output.stdout).map_err(|e| {
-            TargetError::StartFailed(format!("failed to parse getinfo output: {e}"))
+        let result = EclairRpc::new(config.eclair_api_port, SETUP_RPC_TIMEOUT)
+            .run("getinfo", "")
+            .map_err(|e| TargetError::StartFailed(format!("eclair getinfo failed: {e}")))?;
+        let info: GetInfoResponse = serde_json::from_value(result).map_err(|e| {
+            TargetError::StartFailed(format!("failed to parse eclair getinfo result: {e}"))
         })?;
 
         log::info!(
@@ -291,9 +293,7 @@ impl Target for EclairTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        EclairRpc {
-            api_port: self.api_port,
-        }
+        EclairRpc::new(self.api_port, FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {

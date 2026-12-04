@@ -12,7 +12,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Read/write timeout for RPC I/O, so a hung target cannot block forever.
+/// Read/write timeout for RPCs made while executing a fuzz input. Short, so a
+/// hung target is detected quickly.
 ///
 /// To determine the timeout value, we measured target response times to invoice
 /// creation within the Nyx VM while running fuzzing campaigns that saturated
@@ -28,7 +29,16 @@ use serde_json::Value;
 /// TODO: Once HTLC/commitment operations are supported, measure response times
 /// with programs that exercise invoice resolution and increase timeout if
 /// needed.
-const RPC_IO_TIMEOUT: Duration = Duration::from_secs(1);
+pub const FUZZ_RPC_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Read/write timeout for RPCs made while starting a target. Long enough for a
+/// heavily loaded target to answer, but bounded so a hung target cannot block
+/// forever.
+pub const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read/write timeout for RPCs made while stopping a target, for the same
+/// reasons as [`SETUP_RPC_TIMEOUT`].
+pub const TEARDOWN_RPC_TIMEOUT: Duration = SETUP_RPC_TIMEOUT;
 
 /// A target RPC call failed: the connection failed, or the response timed out
 /// or was cut short.
@@ -70,7 +80,8 @@ impl RpcError {
 /// Panics on any other error, i.e., a malformed request or response.
 fn call_failed(e: io::Error, request: &str) -> RpcError {
     match e.kind() {
-        ErrorKind::ConnectionRefused
+        ErrorKind::NotFound
+        | ErrorKind::ConnectionRefused
         | ErrorKind::ConnectionReset
         | ErrorKind::ConnectionAborted
         | ErrorKind::BrokenPipe
@@ -82,18 +93,23 @@ fn call_failed(e: io::Error, request: &str) -> RpcError {
 }
 
 /// Sends a JSON-RPC request over the Unix socket at `socket` and returns the
-/// response's `result`.
+/// response's `result`, with `timeout` bounding each read and write.
 ///
 /// # Errors
 ///
-/// Returns an [`RpcError`] if the call fails to complete: the connection fails,
-/// or the response times out or is cut short.
+/// Returns an [`RpcError`] if the call fails to complete: the socket does not
+/// exist, the connection fails, or the response times out or is cut short.
 ///
 /// # Panics
 ///
 /// - If `params` cannot be serialized or the response is not valid JSON-RPC.
 /// - If the target answers with a JSON-RPC `error`.
-pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<Value, RpcError> {
+pub fn unix_rpc(
+    socket: &Path,
+    method: &str,
+    params: impl Serialize,
+    timeout: Duration,
+) -> Result<Value, RpcError> {
     /// A JSON-RPC response from target. `jsonrpc` and `id` are echoed
     /// back but unused, and exactly one of `result` or `error` is set.
     #[derive(Deserialize)]
@@ -106,9 +122,8 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<V
     let response = (|| -> io::Result<RpcResponse> {
         // Connect to target's RPC socket.
         let mut sock = UnixStream::connect(socket)?;
-        sock.set_read_timeout(Some(RPC_IO_TIMEOUT))
-            .expect("valid timeout");
-        sock.set_write_timeout(Some(RPC_IO_TIMEOUT))
+        sock.set_read_timeout(Some(timeout)).expect("valid timeout");
+        sock.set_write_timeout(Some(timeout))
             .expect("valid timeout");
 
         // Write the request to the socket.
@@ -141,8 +156,9 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<V
     Ok(response.result)
 }
 
-/// Sends an HTTP POST to `localhost:{port}{path}` and returns the JSON response
-/// body.
+/// Sends an HTTP `method` request (e.g., `GET` or `POST`) with `body` to
+/// `localhost:{port}{path}` and returns the JSON response body, with `timeout`
+/// bounding the connect and each read and write.
 ///
 /// # Errors
 ///
@@ -153,24 +169,25 @@ pub fn unix_rpc(socket: &Path, method: &str, params: impl Serialize) -> Result<V
 ///
 /// - If the response lacks a valid `Content-Length` or its body is not valid JSON.
 /// - If the response status code is missing or not 2xx.
-pub fn http_post(
+pub fn http_request(
+    method: &str,
     port: u16,
     path: &str,
     headers: &[(&str, &str)],
     body: &str,
+    timeout: Duration,
 ) -> Result<Value, RpcError> {
     let (status, response) = (|| -> io::Result<(String, Vec<u8>)> {
         // Connect to target's HTTP port.
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let sock = TcpStream::connect_timeout(&addr, RPC_IO_TIMEOUT)?;
-        sock.set_read_timeout(Some(RPC_IO_TIMEOUT))
-            .expect("valid timeout");
-        sock.set_write_timeout(Some(RPC_IO_TIMEOUT))
+        let sock = TcpStream::connect_timeout(&addr, timeout)?;
+        sock.set_read_timeout(Some(timeout)).expect("valid timeout");
+        sock.set_write_timeout(Some(timeout))
             .expect("valid timeout");
         let mut conn = BufReader::new(sock);
 
         // Write the request to the socket.
-        let mut request = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
         for (name, value) in headers {
             write!(request, "{name}: {value}\r\n")?;
         }
@@ -229,6 +246,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    /// Read/write timeout for tests where the target hangs, so the expected
+    /// timeout fires quickly.
+    const HANG_RPC_TIMEOUT: Duration = Duration::from_millis(50);
+
     /// Spawns an RPC server for one connection: it reads the request, runs
     /// `reply` on the stream, then keeps the connection open until the client
     /// closes it. The thread returns the request it read, if any.
@@ -263,7 +284,7 @@ mod tests {
                 .unwrap();
         });
 
-        let result = unix_rpc(&socket, "getblockcount", json!([])).unwrap();
+        let result = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap();
         assert_eq!(result, json!(101));
 
         let request = handle.join().unwrap();
@@ -285,8 +306,18 @@ mod tests {
         let socket = temp_dir.path().join("rpc.sock");
         drop(UnixListener::bind(&socket).unwrap());
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn unix_rpc_target_not_started() {
+        // No socket file yet, as before the target has created it.
+        let temp_dir = TempDir::new().unwrap();
+        let socket = temp_dir.path().join("rpc.sock");
+
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -303,6 +334,7 @@ mod tests {
             &socket,
             "sendrawtransaction",
             json!({ "hexstring": "00".repeat(2 << 20) }),
+            HANG_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
@@ -324,6 +356,7 @@ mod tests {
             &socket,
             "sendrawtransaction",
             json!({ "hexstring": "00".repeat(2 << 20) }),
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
@@ -341,7 +374,7 @@ mod tests {
             stream.read_exact(&mut [0]).unwrap();
         });
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
     }
 
@@ -352,7 +385,7 @@ mod tests {
         let (_temp_dir, socket, _handle) =
             serve_unix(|stream| stream.shutdown(Shutdown::Both).unwrap());
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -361,7 +394,7 @@ mod tests {
         // A hung target reads the request but never answers.
         let (_temp_dir, socket, _handle) = serve_unix(|_| {});
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), HANG_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
     }
 
@@ -373,7 +406,7 @@ mod tests {
             stream.shutdown(Shutdown::Both).unwrap();
         });
 
-        let err = unix_rpc(&socket, "getblockcount", json!([])).unwrap_err();
+        let err = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -384,7 +417,7 @@ mod tests {
         let (_temp_dir, socket, _handle) =
             serve_unix(|stream| stream.write_all(b"not json").unwrap());
 
-        let _ = unix_rpc(&socket, "getblockcount", json!([]));
+        let _ = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT);
     }
 
     #[test]
@@ -395,7 +428,7 @@ mod tests {
         // A target bug: the response is JSON but not a JSON-RPC object.
         let (_temp_dir, socket, _handle) = serve_unix(|stream| stream.write_all(b"[]").unwrap());
 
-        let _ = unix_rpc(&socket, "getblockcount", json!([]));
+        let _ = unix_rpc(&socket, "getblockcount", json!([]), FUZZ_RPC_TIMEOUT);
     }
 
     #[test]
@@ -412,7 +445,12 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = unix_rpc(&socket, "getblockhash", json!({ "height": 102 }));
+        let _ = unix_rpc(
+            &socket,
+            "getblockhash",
+            json!({ "height": 102 }),
+            FUZZ_RPC_TIMEOUT,
+        );
     }
 
     /// Spawns an HTTP server for one connection: it reads the request (head and
@@ -459,7 +497,40 @@ mod tests {
     }
 
     #[test]
-    fn http_post_target_answers() {
+    fn http_request_get_target_answers() {
+        // A GET has an empty body, so its Content-Length is 0.
+        let (port, handle) = serve_http(|stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"block_height\":101}")
+                .unwrap();
+        });
+
+        let result = http_request(
+            "GET",
+            port,
+            "/v1/getinfo",
+            &[("Grpc-Metadata-macaroon", "0201")],
+            "",
+            FUZZ_RPC_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(result, json!({"block_height": 101}));
+
+        let request = handle.join().unwrap();
+        assert_eq!(
+            request.as_deref(),
+            Some(
+                "GET /v1/getinfo HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Grpc-Metadata-macaroon: 0201\r\n\
+                 Content-Length: 0\r\n\
+                 \r\n"
+            )
+        );
+    }
+
+    #[test]
+    fn http_request_post_target_answers() {
         // Every caller header is sent. The target keeps the connection alive,
         // so the body ends at Content-Length, which follows other headers.
         let (port, handle) = serve_http(|stream| {
@@ -470,7 +541,8 @@ mod tests {
                 .unwrap();
         });
 
-        let result = http_post(
+        let result = http_request(
+            "POST",
             port,
             "/getblockcount",
             &[
@@ -478,6 +550,7 @@ mod tests {
                 ("Content-Type", "application/x-www-form-urlencoded"),
             ],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap();
         assert_eq!(result, json!(101));
@@ -498,24 +571,26 @@ mod tests {
     }
 
     #[test]
-    fn http_post_target_down() {
+    fn http_request_target_down() {
         // A port with no listener behind it, as left by a crashed target.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let err = http_post(
+        let err = http_request(
+            "GET",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
-            "[]",
+            "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     }
 
     #[test]
-    fn http_post_target_hangs_during_request() {
+    fn http_request_target_hangs_during_request() {
         // A hung target stops reading, so a request larger than the socket
         // buffers cannot be written in full. The thread returns the stream
         // rather than dropping it, keeping the connection open.
@@ -523,18 +598,20 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let _handle = thread::spawn(move || listener.accept().unwrap().0);
 
-        let err = http_post(
+        let err = http_request(
+            "POST",
             port,
             "/sendrawtransaction",
             &[("Grpc-Metadata-macaroon", "0201")],
             &format!(r#"{{"hexstring":"{}"}}"#, "00".repeat(32 << 20)),
+            HANG_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
     }
 
     #[test]
-    fn http_post_target_dies_during_request() {
+    fn http_request_target_dies_during_request() {
         // The target crashes while a request larger than the socket buffers is
         // still being written, so the rest of the write fails.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -544,18 +621,20 @@ mod tests {
             stream.read_exact(&mut [0]).unwrap();
         });
 
-        let err = http_post(
+        let err = http_request(
+            "POST",
             port,
             "/sendrawtransaction",
             &[("Grpc-Metadata-macaroon", "0201")],
             &format!(r#"{{"hexstring":"{}"}}"#, "00".repeat(32 << 20)),
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
     }
 
     #[test]
-    fn http_post_target_dies_before_reading_request() {
+    fn http_request_target_dies_before_reading_request() {
         // The target crashes before reading the request, closing with it
         // unread, which resets the connection.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -565,67 +644,75 @@ mod tests {
             stream.read_exact(&mut [0]).unwrap();
         });
 
-        let err = http_post(
+        let err = http_request(
+            "POST",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
     }
 
     #[test]
-    fn http_post_target_dies_after_reading_request() {
+    fn http_request_target_dies_after_reading_request() {
         // The target crashes after reading the whole request, before
         // answering.
         let (port, _handle) = serve_http(|stream| stream.shutdown(Shutdown::Both).unwrap());
 
-        let err = http_post(
+        let err = http_request(
+            "GET",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
-            "[]",
+            "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 
     #[test]
-    fn http_post_target_hangs_before_answering() {
+    fn http_request_target_hangs_before_answering() {
         // A hung target reads the request but never answers.
         let (port, _handle) = serve_http(|_| {});
 
-        let err = http_post(
+        let err = http_request(
+            "POST",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            HANG_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
     }
 
     #[test]
-    fn http_post_target_dies_during_answer_head() {
+    fn http_request_target_dies_during_answer_head() {
         // The target crashes partway through writing the response head.
         let (port, _handle) = serve_http(|stream| {
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-").unwrap();
             stream.shutdown(Shutdown::Both).unwrap();
         });
 
-        let err = http_post(
+        let err = http_request(
+            "GET",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
-            "[]",
+            "",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 
     #[test]
-    fn http_post_target_dies_during_answer_body() {
+    fn http_request_target_dies_during_answer_body() {
         // The target crashes partway through writing the response body.
         let (port, _handle) = serve_http(|stream| {
             stream
@@ -634,11 +721,13 @@ mod tests {
             stream.shutdown(Shutdown::Both).unwrap();
         });
 
-        let err = http_post(
+        let err = http_request(
+            "POST",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
@@ -646,7 +735,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "target rejected /getblockcount: 101")]
-    fn http_post_target_answers_without_status_code_panics() {
+    fn http_request_target_answers_without_status_code_panics() {
         // A target bug: the status line has no status code.
         let (port, _handle) = serve_http(|stream| {
             stream
@@ -654,17 +743,19 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = http_post(
+        let _ = http_request(
+            "GET",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
-            "[]",
+            "",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
     #[test]
     #[should_panic(expected = "malformed /getblockcount request or response: no Content-Length")]
-    fn http_post_target_answers_without_content_length_panics() {
+    fn http_request_target_answers_without_content_length_panics() {
         // Chunked encoding (no Content-Length) is valid HTTP but unsupported.
         // LND's Go net/http sends it for a body over 2048 bytes.
         let (port, _handle) = serve_http(|stream| {
@@ -675,11 +766,13 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = http_post(
+        let _ = http_request(
+            "POST",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
@@ -687,7 +780,7 @@ mod tests {
     #[should_panic(
         expected = "malformed /getblockcount request or response: invalid Content-Length: abc"
     )]
-    fn http_post_target_answers_invalid_content_length_panics() {
+    fn http_request_target_answers_invalid_content_length_panics() {
         // A target bug: the Content-Length is not a number.
         let (port, _handle) = serve_http(|stream| {
             stream
@@ -695,17 +788,19 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = http_post(
+        let _ = http_request(
+            "GET",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
-            "[]",
+            "",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
     #[test]
     #[should_panic(expected = "valid JSON response")]
-    fn http_post_target_answers_invalid_json_panics() {
+    fn http_request_target_answers_invalid_json_panics() {
         // A target bug: the response body is not JSON.
         let (port, _handle) = serve_http(|stream| {
             stream
@@ -713,11 +808,13 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = http_post(
+        let _ = http_request(
+            "POST",
             port,
             "/getblockcount",
             &[("Grpc-Metadata-macaroon", "0201")],
             "[]",
+            FUZZ_RPC_TIMEOUT,
         );
     }
 
@@ -725,7 +822,7 @@ mod tests {
     #[should_panic(
         expected = r#"target rejected /getblockhash: {"code":-8,"message":"Block height out of range"}"#
     )]
-    fn http_post_target_rejects_request_panics() {
+    fn http_request_target_rejects_request_panics() {
         // The target rejects a bad call, e.g., invalid params.
         let (port, _handle) = serve_http(|stream| {
             stream
@@ -735,11 +832,13 @@ mod tests {
                 .unwrap();
         });
 
-        let _ = http_post(
+        let _ = http_request(
+            "GET",
             port,
             "/getblockhash",
             &[("Grpc-Metadata-macaroon", "0201")],
             r#"{"height":102}"#,
+            FUZZ_RPC_TIMEOUT,
         );
     }
 }

@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
-use smite::rpc::{RpcError, unix_rpc};
+use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, TEARDOWN_RPC_TIMEOUT, unix_rpc};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -59,12 +59,17 @@ impl ClnConfig {
 pub struct ClnRpc {
     /// Path to the CLN node's unix RPC socket.
     rpc_socket: PathBuf,
+    /// Read/write timeout for each call.
+    timeout: Duration,
 }
 
 impl ClnRpc {
-    fn new(cln_dir: &Path) -> Self {
+    /// Creates an RPC handle for the lightningd socket in `cln_dir`, with
+    /// `timeout` bounding each read and write of every call.
+    fn new(cln_dir: &Path, timeout: Duration) -> Self {
         Self {
             rpc_socket: cln_dir.join("regtest").join("lightning-rpc"),
+            timeout,
         }
     }
 
@@ -74,7 +79,7 @@ impl ClnRpc {
         method: &str,
         params: impl serde::Serialize,
     ) -> Result<serde_json::Value, RpcError> {
-        unix_rpc(&self.rpc_socket, method, params)
+        unix_rpc(&self.rpc_socket, method, params, self.timeout)
     }
 }
 
@@ -153,8 +158,8 @@ impl ClnTarget {
         let mut cmd = Command::new("lightningd");
 
         // LD_PRELOAD the crash handler into lightningd and its subdaemons.
-        // Set only on lightningd (not lightning-cli/bitcoin-cli) to avoid
-        // interfering with helper processes.
+        // Set only on lightningd (not bitcoin-cli) to avoid interfering with
+        // helper processes.
         if let Ok(handler) = std::env::var("SMITE_CRASH_HANDLER") {
             cmd.env("LD_PRELOAD", handler);
         }
@@ -194,7 +199,7 @@ impl ClnTarget {
         ))
     }
 
-    /// Queries CLN's identity public key and blockheight via lightning-cli.
+    /// Queries CLN's identity public key and blockheight via getinfo.
     fn query_info(cln_dir: &Path) -> Result<(secp256k1::PublicKey, u64), TargetError> {
         #[derive(Deserialize)]
         struct GetInfoResponse {
@@ -202,22 +207,11 @@ impl ClnTarget {
             blockheight: u64,
         }
 
-        let output = Command::new("lightning-cli")
-            .arg(format!("--lightning-dir={}", cln_dir.display()))
-            .arg("--network=regtest")
-            .arg("getinfo")
-            .output()?;
-
-        if !output.status.success() {
-            return Err(TargetError::StartFailed(format!(
-                "lightning-cli getinfo failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-
-        let info: GetInfoResponse = serde_json::from_slice(&output.stdout).map_err(|e| {
-            TargetError::StartFailed(format!("failed to parse lightning-cli output: {e}"))
-        })?;
+        let info: GetInfoResponse = Self::rpc_json(
+            &ClnRpc::new(cln_dir, SETUP_RPC_TIMEOUT),
+            "getinfo",
+            serde_json::json!({}),
+        )?;
 
         log::info!(
             "CLN identity pubkey: {}, blockheight: {}",
@@ -251,7 +245,7 @@ impl ClnTarget {
             status: String,
         }
 
-        let mut rpc = ClnRpc::new(cln_dir);
+        let mut rpc = ClnRpc::new(cln_dir, SETUP_RPC_TIMEOUT);
         let NewAddrResponse { bech32 } = Self::rpc_json(
             &rpc,
             "newaddr",
@@ -297,30 +291,28 @@ impl ClnTarget {
 
 impl Drop for ClnTarget {
     fn drop(&mut self) {
-        // Use `lightning-cli stop` for graceful shutdown instead of SIGTERM.
+        // Use the `stop` RPC for graceful shutdown instead of SIGTERM.
         // lightningd's SIGTERM handler calls _exit(), which skips atexit handlers
         // and prevents LLVM coverage profraw data from being written. The `stop`
         // RPC triggers a clean exit through the event loop, running atexit handlers.
-        log::debug!("lightningd: requesting graceful shutdown via lightning-cli stop");
-        let result = Command::new("lightning-cli")
-            .arg(format!("--lightning-dir={}", self.cln_dir.display()))
-            .arg("--network=regtest")
-            .arg("stop")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        if result.is_ok_and(|s| s.success()) {
-            // Wait for lightningd to fully exit with a timeout. The RPC response
-            // is sent just before `return` from main(), so there's a small window
-            // where the CLI has returned but lightningd hasn't exited yet.
-            log::debug!("lightningd: waiting for process to exit");
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !self.cln.has_exited() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
+        log::debug!("lightningd: requesting graceful shutdown via stop RPC");
+        // We don't use `self.rpc()` here, since its fuzzing timeout is too
+        // short for a loaded target to stop in time.
+        match ClnRpc::new(&self.cln_dir, TEARDOWN_RPC_TIMEOUT).run("stop", serde_json::json!({})) {
+            Ok(_) => {
+                // Wait for lightningd to fully exit with a timeout. The RPC
+                // response is sent just before `return` from main(), so there's
+                // a small window where the RPC has returned but lightningd
+                // hasn't exited yet.
+                log::debug!("lightningd: waiting for process to exit");
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !self.cln.has_exited() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
-        } else {
-            log::debug!("lightningd: lightning-cli stop failed, falling back to SIGTERM");
+            Err(e) => {
+                log::debug!("lightningd: stop RPC failed ({e}), falling back to SIGTERM");
+            }
         }
         // ManagedProcess::drop handles cleanup. If lightningd already exited,
         // has_exited() returns true and no signal is sent. If the timeout
@@ -363,7 +355,7 @@ impl Target for ClnTarget {
     }
 
     fn rpc(&self) -> Self::Rpc {
-        ClnRpc::new(&self.cln_dir)
+        ClnRpc::new(&self.cln_dir, FUZZ_RPC_TIMEOUT)
     }
 
     fn bitcoin_cli(&self) -> &BitcoinCli {
