@@ -11,6 +11,7 @@ use smite::bolt::{Message, MessageType};
 /// - `channel_ready`: `alias` if present
 /// - `shutdown`: `scriptpubkey`
 /// - `update_add_htlc`: `id`, `amount_msat`, `payment_hash`, `cltv_expiry`
+/// - `update_fee`: `feerate_per_kw`
 /// - `error`, `warning`, `tx_abort`: `data`, quoted and escaped
 #[must_use]
 pub fn describe(msg: &Message) -> String {
@@ -78,6 +79,7 @@ fn details(msg: &Message) -> Vec<String> {
             format!("payment_hash={}", hex::encode(add.payment_hash)),
             format!("cltv_expiry={}", add.cltv_expiry),
         ],
+        Message::UpdateFee(fee) => vec![format!("feerate_per_kw={}", fee.feerate_per_kw)],
         Message::Error(e) => vec![data_field(&e.data)],
         Message::Warning(w) => vec![data_field(&w.data)],
         Message::TxAbort(a) => vec![data_field(&a.data)],
@@ -100,7 +102,7 @@ mod tests {
     use smite::bolt::{
         CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId, ChannelReady, ChannelReadyTlvs, Error,
         FundingCreated, Message, PAYMENT_ONION_PACKET_SIZE, Ping, SHA256_HASH_SIZE, ShortChannelId,
-        Shutdown, TXID_SIZE, TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, Warning,
+        Shutdown, TXID_SIZE, TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFee, Warning,
     };
 
     const CHANNEL_ID: ChannelId = ChannelId::new([0x11; CHANNEL_ID_SIZE]);
@@ -176,6 +178,21 @@ mod tests {
                  payment_hash={}, cltv_expiry=144",
                 channel_id_hex(),
                 "33".repeat(SHA256_HASH_SIZE)
+            )
+        );
+    }
+
+    #[test]
+    fn describes_feerate() {
+        let fee = Message::UpdateFee(UpdateFee {
+            channel_id: CHANNEL_ID,
+            feerate_per_kw: 2500,
+        });
+        assert_eq!(
+            describe(&fee),
+            format!(
+                "update_fee(134): channel_id={}, feerate_per_kw=2500",
+                channel_id_hex()
             )
         );
     }
