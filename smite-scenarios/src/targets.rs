@@ -41,6 +41,15 @@ pub fn check_crash_log() -> Result<(), TargetError> {
     Ok(())
 }
 
+/// Returns true if `SMITE_TARGET_DEBUG_LOGS` is set, which asks the target to
+/// log at debug level.
+///
+/// Currently only honored by LND.
+/// TODO: support other targets as needed for post-campaign analysis.
+fn debug_logs() -> bool {
+    std::env::var_os("SMITE_TARGET_DEBUG_LOGS").is_some()
+}
+
 /// Abstraction over target RPC operations for executing commands on a running
 /// target, allowing target-specific implementations.
 pub trait TargetRpc {
