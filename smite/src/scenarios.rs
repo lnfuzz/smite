@@ -97,6 +97,15 @@ fn init_logging() {
     simple_logger::init_with_env().expect("logger not already set");
 }
 
+/// Turns logging off for the fuzz inputs in Nyx mode, unless `nyx_log` sends
+/// it to the host.
+#[cfg(feature = "nyx")]
+fn disable_unread_logging() {
+    if std::env::var("SMITE_NYX").is_ok() && std::env::var("SMITE_NYX_LOG").is_err() {
+        log::set_max_level(log::LevelFilter::Off);
+    }
+}
+
 /// Run a scenario with the standard runner.
 ///
 /// This is the main entry point for smite scenario binaries. It initializes
@@ -142,6 +151,10 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
     };
 
     log::info!("Scenario initialized! Executing input...");
+
+    // Disable further logging in Nyx mode, since Nyx ignores the log anyway.
+    #[cfg(feature = "nyx")]
+    disable_unread_logging();
 
     // In Nyx mode the snapshot is taken here and a new fuzz input is provided each reset.
     let input = runner.get_fuzz_input();
