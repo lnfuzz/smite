@@ -660,6 +660,40 @@ fn display_send_update_add_htlc_program() {
 }
 
 #[test]
+fn display_send_update_fee_program() {
+    let instructions = vec![
+        Instruction {
+            operation: Operation::LoadChannelId([0xcd; 32]),
+            inputs: vec![],
+        },
+        Instruction {
+            operation: Operation::LoadFeeratePerKw(5_000),
+            inputs: vec![],
+        },
+        Instruction {
+            operation: Operation::SendUpdateFee,
+            inputs: vec![0, 1],
+        },
+    ];
+
+    let program = Program { instructions };
+    assert_well_formed(&program);
+    let text = program.to_string();
+    let lines: Vec<&str> = text.lines().collect();
+
+    let cid_hex = "cd".repeat(32);
+    let expected: Vec<String> = vec![
+        format!("v0 = LoadChannelId(0x{cid_hex})"),
+        "v1 = LoadFeeratePerKw(5000)".into(),
+        "SendUpdateFee(v0, v1)".into(),
+    ];
+    assert_eq!(lines.len(), expected.len(), "line count mismatch");
+    for (i, (got, want)) in lines.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(got, want, "line {i} mismatch");
+    }
+}
+
+#[test]
 fn display_send_shutdown_program() {
     let instructions = vec![
         Instruction {
