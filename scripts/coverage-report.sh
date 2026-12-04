@@ -12,6 +12,12 @@
 # 2. Runs each corpus input through the target scenario
 # 3. Merges coverage data and generates an HTML report
 #
+# With ARTIFACTS_DIR set (LND only for now), this script also saves artifacts
+# for each corpus input to $ARTIFACTS_DIR/:
+# - scenario debug log (scenario.log)
+# - target debug log (lnd.log)
+# - target databases (db/)
+#
 set -eu
 
 if [ $# -lt 3 ]; then
@@ -26,6 +32,7 @@ if [ $# -lt 3 ]; then
     echo "Environment variables:"
     echo "  REBUILD=1   Force rebuild of Docker image"
     echo "  PARALLEL=N  Number of parallel jobs (default: number of CPU cores)"
+    echo "  ARTIFACTS_DIR=DIR  Also keep each input's logs and databases (lnd only)"
     exit 1
 fi
 
@@ -119,6 +126,29 @@ fi
 # mount.
 DOCKER_TMPFS=(--tmpfs /tmp:rw,exec,size=1g)
 
+# Optional per-input artifacts. If enabled, the scenario keeps the target's data
+# directory (SMITE_DATA_DIR), so we can copy the target's logs and databases out
+# after shutdown.
+#
+# ARTIFACT_LOGS and ARTIFACT_DBS are space-separated paths and may contain
+# globs.
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-}"
+ARTIFACT_LOGS=""
+ARTIFACT_DBS=""
+if [ -n "$ARTIFACTS_DIR" ]; then
+    case "$TARGET" in
+        lnd)
+            ARTIFACT_LOGS=/tmp/data/lnd/logs/bitcoin/regtest/lnd.log
+            ARTIFACT_DBS='/tmp/data/lnd/data/graph/regtest/*.db'
+            ;;
+        *)
+            echo "Error: ARTIFACTS_DIR is not supported for $TARGET yet"
+            exit 1
+            ;;
+    esac
+    ARTIFACTS_DIR="$(mkdir -p "$ARTIFACTS_DIR" && cd "$ARTIFACTS_DIR" && pwd)"
+fi
+
 # Build coverage image if needed (use REBUILD=1 to force rebuild)
 if [ "${REBUILD:-}" = "1" ] || ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -143,7 +173,8 @@ mkdir -p "$OUTPUT_DIR/covdata"
 MIN_COV_SIZE=0
 
 # Runs a single corpus input through the scenario and collects coverage data
-# in covdata/<name>, where <name> is the input's dir_name.
+# in covdata/<name>, where <name> is the input's dir_name. With ARTIFACTS_DIR
+# set, also keeps the input's artifacts in $ARTIFACTS_DIR/<name>.
 #
 # Note: We mount the entire corpus directory because AFL++ filenames contain
 # colons (e.g., id:000000,time:0) which conflict with Docker's -v syntax. Also
@@ -151,21 +182,48 @@ MIN_COV_SIZE=0
 # (CLN produces multiple profraw files per run for its subdaemon processes).
 run_input() {
     local input_name="$1"
-    local covdir
-    covdir="$OUTPUT_DIR/covdata/$(dir_name "$input_name")"
+    local name
+    name=$(dir_name "$input_name")
+    local covdir="$OUTPUT_DIR/covdata/$name"
+    local artdir="${ARTIFACTS_DIR:+$ARTIFACTS_DIR/$name}"
     local max_retries=3
+
+    local artifact_args=()
+    local cmd=("$SCENARIO_BIN")
+    if [ -n "$artdir" ]; then
+        artifact_args=(-v "$artdir:/artifacts"
+            -e SMITE_DATA_DIR=/tmp/data
+            -e RUST_LOG=debug
+            -e SMITE_TARGET_DEBUG_LOGS=1
+            -e ARTIFACT_LOGS="$ARTIFACT_LOGS"
+            -e ARTIFACT_DBS="$ARTIFACT_DBS")
+        # The container's shell expands the variables. $ARTIFACT_LOGS and
+        # $ARTIFACT_DBS are unquoted on purpose, so that it splits and globs
+        # them.
+        # shellcheck disable=SC2016
+        cmd=(sh -c '
+            "$1" >/artifacts/scenario.log 2>&1
+            cp $ARTIFACT_LOGS /artifacts/
+            mkdir /artifacts/db
+            cp $ARTIFACT_DBS /artifacts/db/' sh "$SCENARIO_BIN")
+    fi
 
     for ((attempt=0; attempt<max_retries; attempt++)); do
         rm -rf "$covdir"
         mkdir "$covdir"
+        if [ -n "$artdir" ]; then
+            rm -rf "$artdir"
+            mkdir "$artdir"
+        fi
 
         docker run --rm "${DOCKER_USER[@]}" "${DOCKER_TMPFS[@]}" \
             -v "$CORPUS_DIR:/corpus:ro" \
             -v "$covdir:/covdata" \
             -e SMITE_INPUT="/corpus/$input_name" \
             "${COV_ENV[@]}" \
+            "${artifact_args[@]}" \
             "$DOCKER_IMAGE" \
-            "$SCENARIO_BIN" >/dev/null 2>&1 || true
+            "${cmd[@]}" >/dev/null 2>&1 || true
 
         # Check if coverage data was produced
         if [ -n "$(ls -A "$covdir" 2>/dev/null)" ]; then
