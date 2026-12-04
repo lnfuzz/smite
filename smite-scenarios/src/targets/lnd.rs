@@ -14,7 +14,7 @@ use smite::process::ManagedProcess;
 use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
 
 use super::bitcoind;
-use super::{Target, TargetError, TargetRpc, check_crash_log};
+use super::{Target, TargetError, TargetRpc, check_crash_log, debug_logs};
 
 /// Configuration for the LND target.
 pub struct LndConfig {
@@ -143,9 +143,11 @@ impl LndTarget {
 
         fs::create_dir_all(lnd_dir)?;
 
+        let debuglevel = if debug_logs() { "debug" } else { "info" };
+
         let mut cmd = Command::new("lnd");
         cmd.arg("--noseedbackup")
-            .arg("--debuglevel=info")
+            .arg(format!("--debuglevel={debuglevel}"))
             .arg("--bitcoin.active")
             .arg("--bitcoin.regtest")
             .arg("--bitcoin.node=bitcoind")
