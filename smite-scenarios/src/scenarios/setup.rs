@@ -71,7 +71,7 @@ impl<T: Target> SnapshotSetup<T> for PostInitSetup {
 
         // Drain any remaining post-init noise so the snapshot starts with a
         // clean connection.
-        ping_pong(&mut conn)?;
+        ping_pong(&mut conn, None)?;
 
         let context = ProgramContext {
             target_pubkey: *target.pubkey(),

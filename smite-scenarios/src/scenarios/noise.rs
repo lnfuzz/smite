@@ -237,7 +237,7 @@ impl<T: Target> Scenario for NoiseScenario<T> {
         let (mut sync_conn, target_init) = handshake_with_target(&target, TIMEOUT)?;
         let echo = Message::Init(Init::echo(&target_init)).encode();
         sync_conn.send_message(&echo)?;
-        ping_pong(&mut sync_conn)?;
+        ping_pong(&mut sync_conn, None)?;
 
         // Establish the fuzz connection that will be snapshotted in its
         // pre-handshake state.
@@ -314,7 +314,7 @@ impl<T: Target> Scenario for NoiseScenario<T> {
         // connection to ensure it has processed the fuzz data.
         if !self.target_disconnected() {
             log::debug!("[{:?}] Syncing via ping-pong", start.elapsed());
-            if let Err(e) = ping_pong(&mut self.sync_conn) {
+            if let Err(e) = ping_pong(&mut self.sync_conn, Some(start)) {
                 log::debug!("[{:?}] Sync ping-pong failed: {e}", start.elapsed());
                 let violation = if e.is_timeout() {
                     Violation::Hung

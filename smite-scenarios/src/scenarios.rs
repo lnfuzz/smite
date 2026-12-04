@@ -13,12 +13,13 @@ pub use noise::NoiseScenario;
 pub use setup::{PostInitSetup, SnapshotSetup};
 use smite::scenarios::ScenarioError;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitcoin::secp256k1::SecretKey;
 use smite::bolt::{Error, Init, Message, Ping};
 use smite::noise::NoiseConnection;
 
+use crate::message_log::describe;
 use crate::targets::Target;
 
 /// Peer `error` messages after which a target is known to "park" the
@@ -113,11 +114,14 @@ pub enum PingOutcome {
 /// This ensures the target has done initial processing of any previously sent
 /// message before we check if it's still alive.
 ///
+/// Logs each message received other than a ping or pong, including the elapsed
+/// time if `start` is set.
+///
 /// # Errors
 ///
 /// Returns an error if the connection is closed or times out.
-pub fn ping_pong(conn: &mut NoiseConnection) -> Result<(), ScenarioError> {
-    match ping_pong_inner(conn, false)? {
+pub fn ping_pong(conn: &mut NoiseConnection, start: Option<Instant>) -> Result<(), ScenarioError> {
+    match ping_pong_inner(conn, false, start)? {
         PingOutcome::Pong => Ok(()),
         PingOutcome::ParkedConnection(_) => {
             unreachable!("stopping on known errors is disabled")
@@ -131,20 +135,31 @@ pub fn ping_pong(conn: &mut NoiseConnection) -> Result<(), ScenarioError> {
 /// # Errors
 ///
 /// Returns an error if the connection is closed or times out.
-pub fn ping_pong_checked(conn: &mut NoiseConnection) -> Result<PingOutcome, ScenarioError> {
-    ping_pong_inner(conn, true)
+pub fn ping_pong_checked(
+    conn: &mut NoiseConnection,
+    start: Instant,
+) -> Result<PingOutcome, ScenarioError> {
+    ping_pong_inner(conn, true, Some(start))
 }
 
 fn ping_pong_inner(
     conn: &mut NoiseConnection,
     stop_on_known_error: bool,
+    start: Option<Instant>,
 ) -> Result<PingOutcome, ScenarioError> {
     conn.send_message(&Message::Ping(Ping::new(0)).encode())?;
 
     // Read messages until we get a pong
     loop {
         let msg_bytes = conn.recv_message()?;
-        match Message::decode(&msg_bytes)? {
+        let msg = Message::decode(&msg_bytes)?;
+        if !matches!(msg, Message::Ping(_) | Message::Pong(_)) {
+            match start {
+                Some(start) => log::debug!("[{:?}] received {}", start.elapsed(), describe(&msg)),
+                None => log::debug!("received {}", describe(&msg)),
+            }
+        }
+        match msg {
             Message::Pong(_) => return Ok(PingOutcome::Pong),
             Message::Error(e) if stop_on_known_error && is_known_parked_error(&e) => {
                 let msg = e.message().unwrap_or("<non-utf8>").to_string();

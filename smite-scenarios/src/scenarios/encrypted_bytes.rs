@@ -34,7 +34,7 @@ impl<T: Target> Scenario for EncryptedBytesScenario<T> {
         // For JVM-based targets (i.e. Eclair), this  causes the necessary
         // classes to load and be JIT compiled before we take the snapshot,
         // speeding up every subsequent iteration.
-        ping_pong(&mut conn)?;
+        ping_pong(&mut conn, None)?;
 
         Ok(Self { conn, target })
     }
@@ -56,7 +56,7 @@ impl<T: Target> Scenario for EncryptedBytesScenario<T> {
         // processing has been done. The target node could still be doing
         // further async processing of the message, but we have no good way to
         // tell whether that is happening.
-        if let Err(e) = ping_pong(&mut self.conn) {
+        if let Err(e) = ping_pong(&mut self.conn, Some(start)) {
             log::debug!("[{:?}] ping_pong: {e}", start.elapsed());
             if e.is_timeout() {
                 return ScenarioResult::Fail(Violation::Hung.to_string());

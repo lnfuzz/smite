@@ -460,6 +460,74 @@ impl Message {
         }
     }
 
+    /// Returns the ID of the channel the message is about, if it names one.
+    ///
+    /// For `open_channel`, `accept_channel`, `funding_created`,
+    /// `open_channel2` and `accept_channel2`, this is the temporary channel ID.
+    #[must_use]
+    pub fn channel_id(&self) -> Option<ChannelId> {
+        match self {
+            Self::OpenChannel(OpenChannel {
+                temporary_channel_id: id,
+                ..
+            })
+            | Self::AcceptChannel(AcceptChannel {
+                temporary_channel_id: id,
+                ..
+            })
+            | Self::FundingCreated(FundingCreated {
+                temporary_channel_id: id,
+                ..
+            })
+            | Self::OpenChannel2(OpenChannel2 {
+                temporary_channel_id: id,
+                ..
+            })
+            | Self::AcceptChannel2(AcceptChannel2 {
+                temporary_channel_id: id,
+                ..
+            })
+            | Self::Warning(Warning { channel_id: id, .. })
+            | Self::Stfu(Stfu { channel_id: id, .. })
+            | Self::Error(Error { channel_id: id, .. })
+            | Self::FundingSigned(FundingSigned { channel_id: id, .. })
+            | Self::ChannelReady(ChannelReady { channel_id: id, .. })
+            | Self::Shutdown(Shutdown { channel_id: id, .. })
+            | Self::ClosingComplete(ClosingComplete { channel_id: id, .. })
+            | Self::ClosingSig(ClosingSig { channel_id: id, .. })
+            | Self::TxAddInput(TxAddInput { channel_id: id, .. })
+            | Self::TxAddOutput(TxAddOutput { channel_id: id, .. })
+            | Self::TxRemoveInput(TxRemoveInput { channel_id: id, .. })
+            | Self::TxRemoveOutput(TxRemoveOutput { channel_id: id, .. })
+            | Self::TxComplete(TxComplete { channel_id: id, .. })
+            | Self::TxSignatures(TxSignatures { channel_id: id, .. })
+            | Self::TxInitRbf(TxInitRbf { channel_id: id, .. })
+            | Self::TxAckRbf(TxAckRbf { channel_id: id, .. })
+            | Self::TxAbort(TxAbort { channel_id: id, .. })
+            | Self::UpdateAddHtlc(UpdateAddHtlc { channel_id: id, .. })
+            | Self::UpdateFulfillHtlc(UpdateFulfillHtlc { channel_id: id, .. })
+            | Self::UpdateFailHtlc(UpdateFailHtlc { channel_id: id, .. })
+            | Self::CommitmentSigned(CommitmentSigned { channel_id: id, .. })
+            | Self::RevokeAndAck(RevokeAndAck { channel_id: id, .. })
+            | Self::UpdateFee(UpdateFee { channel_id: id, .. })
+            | Self::UpdateFailMalformedHtlc(UpdateFailMalformedHtlc { channel_id: id, .. })
+            | Self::ChannelReestablish(ChannelReestablish { channel_id: id, .. })
+            | Self::AnnouncementSignatures(AnnouncementSignatures { channel_id: id, .. }) => {
+                Some(*id)
+            }
+            Self::Init(_)
+            | Self::Ping(_)
+            | Self::Pong(_)
+            | Self::ChannelAnnouncement(_)
+            | Self::NodeAnnouncement(_)
+            | Self::ChannelUpdate(_)
+            | Self::QueryShortChannelIds(_)
+            | Self::ReplyShortChannelIdsEnd(_)
+            | Self::GossipTimestampFilter(_)
+            | Self::Unknown { .. } => None,
+        }
+    }
+
     /// Encodes to wire format (with 2-byte message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -1743,6 +1811,29 @@ mod tests {
             assert_eq!(msg.to_string(), format!("{name}({})", ty.as_u16()));
             assert_eq!(msg.to_string(), ty.to_string());
         }
+    }
+
+    #[test]
+    fn message_channel_id() {
+        let open = sample_open_channel();
+        assert_eq!(
+            Message::OpenChannel(open.clone()).channel_id(),
+            Some(open.temporary_channel_id)
+        );
+        let signed = sample_funding_signed();
+        assert_eq!(
+            Message::FundingSigned(signed.clone()).channel_id(),
+            Some(signed.channel_id)
+        );
+        assert_eq!(
+            Message::Error(Error::all_channels("")).channel_id(),
+            Some(ChannelId::ALL)
+        );
+        assert_eq!(Message::Ping(Ping::new(0)).channel_id(), None);
+        assert_eq!(
+            Message::ChannelUpdate(sample_channel_update()).channel_id(),
+            None
+        );
     }
 
     #[test]
