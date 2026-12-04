@@ -11,6 +11,7 @@ use smite::bolt::{Message, MessageType};
 /// - `channel_ready`: `alias` if present
 /// - `shutdown`: `scriptpubkey`
 /// - `update_add_htlc`: `id`, `amount_msat`, `payment_hash`, `cltv_expiry`
+/// - `error`, `warning`, `tx_abort`: `data`, quoted and escaped
 #[must_use]
 pub fn describe(msg: &Message) -> String {
     let fields: Vec<String> = channel_id_field(msg)
@@ -77,8 +78,16 @@ fn details(msg: &Message) -> Vec<String> {
             format!("payment_hash={}", hex::encode(add.payment_hash)),
             format!("cltv_expiry={}", add.cltv_expiry),
         ],
+        Message::Error(e) => vec![data_field(&e.data)],
+        Message::Warning(w) => vec![data_field(&w.data)],
+        Message::TxAbort(a) => vec![data_field(&a.data)],
         _ => Vec::new(),
     }
+}
+
+/// Returns the escaped `data` field of an `error`, `warning` or `tx_abort`.
+fn data_field(data: &[u8]) -> String {
+    format!("data={:?}", String::from_utf8_lossy(data))
 }
 
 #[cfg(test)]
@@ -89,9 +98,9 @@ mod tests {
     use bitcoin::secp256k1::ecdsa::Signature;
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
     use smite::bolt::{
-        CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId, ChannelReady, ChannelReadyTlvs,
+        CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId, ChannelReady, ChannelReadyTlvs, Error,
         FundingCreated, Message, PAYMENT_ONION_PACKET_SIZE, Ping, SHA256_HASH_SIZE, ShortChannelId,
-        Shutdown, TXID_SIZE, UpdateAddHtlc, UpdateAddHtlcTlvs,
+        Shutdown, TXID_SIZE, TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, Warning,
     };
 
     const CHANNEL_ID: ChannelId = ChannelId::new([0x11; CHANNEL_ID_SIZE]);
@@ -183,6 +192,53 @@ mod tests {
         assert_eq!(
             describe(&channel_ready(None)),
             format!("channel_ready(36): channel_id={}", channel_id_hex())
+        );
+    }
+
+    #[test]
+    fn describes_data_of_error_warning_and_tx_abort() {
+        let id = channel_id_hex();
+        assert_eq!(
+            describe(&Message::Error(Error::for_channel(
+                CHANNEL_ID,
+                "bad feerate"
+            ))),
+            format!("error(17): channel_id={id}, data=\"bad feerate\"")
+        );
+        assert_eq!(
+            describe(&Message::Warning(Warning::for_channel(CHANNEL_ID, ""))),
+            format!("warning(1): channel_id={id}, data=\"\"")
+        );
+        assert_eq!(
+            describe(&Message::TxAbort(TxAbort::new(CHANNEL_ID, "aborted"))),
+            format!("tx_abort(74): channel_id={id}, data=\"aborted\"")
+        );
+    }
+
+    #[test]
+    fn escapes_data() {
+        let error = Error::for_channel(CHANNEL_ID, "say \"no\"\nthen\tstop");
+        assert_eq!(
+            describe(&Message::Error(error)),
+            format!(
+                "error(17): channel_id={}, data=\"say \\\"no\\\"\\nthen\\tstop\"",
+                channel_id_hex()
+            )
+        );
+    }
+
+    #[test]
+    fn replaces_invalid_utf8_in_data() {
+        let error = Error {
+            channel_id: CHANNEL_ID,
+            data: vec![b'o', b'k', 0xff],
+        };
+        assert_eq!(
+            describe(&Message::Error(error)),
+            format!(
+                "error(17): channel_id={}, data=\"ok\u{fffd}\"",
+                channel_id_hex()
+            )
         );
     }
 
