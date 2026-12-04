@@ -19,6 +19,7 @@ use bitcoin::secp256k1::SecretKey;
 use smite::bolt::{Error, Init, Message, Ping};
 use smite::noise::NoiseConnection;
 
+use crate::message_log::describe;
 use crate::targets::Target;
 
 /// Peer `error` messages after which a target is known to "park" the
@@ -154,8 +155,8 @@ fn ping_pong_inner(
         let msg = Message::decode(&msg_bytes)?;
         if !matches!(msg, Message::Ping(_) | Message::Pong(_)) {
             match start {
-                Some(start) => log::debug!("[{:?}] received {msg}", start.elapsed()),
-                None => log::debug!("received {msg}"),
+                Some(start) => log::debug!("[{:?}] received {}", start.elapsed(), describe(&msg)),
+                None => log::debug!("received {}", describe(&msg)),
             }
         }
         match msg {
