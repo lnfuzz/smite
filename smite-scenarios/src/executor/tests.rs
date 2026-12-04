@@ -1466,6 +1466,62 @@ fn execute_send_update_add_htlc_pays_invoice() {
 }
 
 #[test]
+fn execute_send_update_fee() {
+    let channel_id = funding_channel_id();
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    send_update_fee(&mut b, funded.channel_id);
+
+    let mut fx = recv_funding_signed_fixture();
+    fx.run(&b.build());
+
+    // The instructions send 1 `open_channel`, 1 `funding_created` and 1
+    // `update_fee` message.
+    assert_eq!(fx.sent_len(), 3);
+    assert_eq!(
+        fx.sent::<UpdateFee>(2),
+        UpdateFee {
+            channel_id,
+            feerate_per_kw: UPDATE_FEE_FEERATE_PER_KW,
+        }
+    );
+
+    // The new feerate must be queued for the counterparty's next commitment,
+    // not the holder's.
+    let state = fx.channel_state(&channel_id);
+    let pending = &state.counterparty_commitment_updates().pending_commit;
+    assert_eq!(pending.len(), 1);
+    let CommitmentUpdate::UpdateFee { feerate_per_kw } = pending[0] else {
+        panic!("expected a queued fee update");
+    };
+    assert_eq!(feerate_per_kw, UPDATE_FEE_FEERATE_PER_KW);
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+}
+
+#[test]
+fn execute_send_update_fee_unknown_channel() {
+    let channel_id = ChannelId::new([0x7a; 32]);
+    // No channel exists for this channel_id, but still send the `update_fee`
+    // to exercise the target's handling of unknown channels.
+    let mut b = ProgramBuilder::new();
+    let channel_id_var = b.append(Operation::LoadChannelId(channel_id.0), &[]);
+    send_update_fee(&mut b, channel_id_var);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    assert_eq!(fx.sent_len(), 1);
+    assert_eq!(
+        fx.sent::<UpdateFee>(0),
+        UpdateFee {
+            channel_id,
+            feerate_per_kw: UPDATE_FEE_FEERATE_PER_KW,
+        }
+    );
+    assert!(fx.channel_states().is_empty());
+}
+
+#[test]
 fn execute_create_invoice_rejects_invalid_invoice() {
     let mut b = ProgramBuilder::new();
     b.append(Operation::CreateInvoice, &[]);
