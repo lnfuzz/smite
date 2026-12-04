@@ -90,40 +90,57 @@ impl MutatorState {
     /// Applies a random number of stacked mutations to `program`. The stack
     /// count is a power of two in `[1, 16]` to give a mix of small tweaks and
     /// larger leaps per execution, similar in spirit to AFL++'s havoc stage.
-    /// Records the ordered list of mutator names in `last_sequence`.
+    /// A mutator that reports no change is re-picked, and a stack that leaves
+    /// `program` unchanged is redone, so the parent is never executed again.
+    /// Records the applied mutators in `last_sequence`.
     fn mutate_stacked(&mut self, program: &mut Program) {
-        self.last_sequence.clear();
-        // Power-of-two stack count: 1, 2, 4, 8, or 16 mutations.
-        let stack = 1u32 << self.rng.random_range(0..=4);
-        for _ in 0..stack {
-            // Uniform pick between the available mutators.
-            let name = match self.rng.random_range(0..5) {
-                0 => {
-                    OperationParamMutator.mutate(program, &mut self.rng);
-                    "op-param"
-                }
-                1 => {
-                    InputSwapMutator.mutate(program, &mut self.rng);
-                    "input-swap"
-                }
-                2 => {
-                    InstructionDeleteMutator.mutate(program, &mut self.rng);
-                    "instr-delete"
-                }
-                3 => {
-                    InstructionReorderMutator.mutate(program, &mut self.rng);
-                    "instr-reorder"
-                }
-                4 => {
-                    let mutator =
-                        GeneratorInsertionMutator::new(AnyGenerator::choose(&mut self.rng));
-                    mutator.mutate(program, &mut self.rng);
-                    "gen-insert"
-                }
-                _ => unreachable!("random_range() bound out of sync with match arms"),
-            };
-            self.last_sequence.push(name);
+        let parent = program.clone();
+        loop {
+            self.last_sequence.clear();
+            // Power-of-two stack count: 1, 2, 4, 8, or 16 mutations.
+            let stack = 1u32 << self.rng.random_range(0..=4);
+            for _ in 0..stack {
+                // Terminates because gen-insert always applies.
+                let name = loop {
+                    if let Some(name) = self.mutate_once(program) {
+                        break name;
+                    }
+                };
+                self.last_sequence.push(name);
+            }
+            // Mutations can cancel out, such as a reorder undone by another.
+            if *program != parent {
+                return;
+            }
         }
+    }
+
+    /// Applies one uniformly picked mutator. Returns its name if it applied.
+    fn mutate_once(&mut self, program: &mut Program) -> Option<&'static str> {
+        let (applied, name) = match self.rng.random_range(0..5) {
+            0 => (
+                OperationParamMutator.mutate(program, &mut self.rng),
+                "op-param",
+            ),
+            1 => (
+                InputSwapMutator.mutate(program, &mut self.rng),
+                "input-swap",
+            ),
+            2 => (
+                InstructionDeleteMutator.mutate(program, &mut self.rng),
+                "instr-delete",
+            ),
+            3 => (
+                InstructionReorderMutator.mutate(program, &mut self.rng),
+                "instr-reorder",
+            ),
+            4 => {
+                let mutator = GeneratorInsertionMutator::new(AnyGenerator::choose(&mut self.rng));
+                (mutator.mutate(program, &mut self.rng), "gen-insert")
+            }
+            _ => unreachable!("random_range() bound out of sync with match arms"),
+        };
+        applied.then_some(name)
     }
 
     /// Postcard-encodes `program` into `self.out_buf`, reusing the existing
@@ -596,6 +613,29 @@ mod tests {
             return;
         }
         panic!("no stacked mutations of existing input after 10 attempts");
+    }
+
+    #[test]
+    fn mutate_stacked_records_only_applied_mutations() {
+        // Only gen-insert applies to an empty program, so it must come first.
+        let mut state = MutatorState::new(8);
+        for _ in 0..50 {
+            let mut program = ProgramBuilder::new().build();
+            state.mutate_stacked(&mut program);
+            assert_eq!(state.last_sequence[0], "gen-insert");
+            assert!(state.last_sequence.len().is_power_of_two());
+        }
+    }
+
+    #[test]
+    fn mutate_stacked_never_returns_the_parent() {
+        let mut state = MutatorState::new(9);
+        for _ in 0..5000 {
+            let parent = state.generate_fresh();
+            let mut program = parent.clone();
+            state.mutate_stacked(&mut program);
+            assert_ne!(program, parent, "{:?} left the parent", state.last_sequence);
+        }
     }
 
     #[test]

@@ -39,7 +39,10 @@ impl Mutator for InstructionReorderMutator {
             .filter(|&i| {
                 // Ensure the candidate is an Act and does not depend on anything
                 // defined at or after Act_1, guaranteeing it can be safely moved up.
+                // Swapping identical instructions would at most rewire consumers,
+                // which input-swap already explores.
                 !program.instructions[i].operation.is_pure()
+                    && program.instructions[i] != program.instructions[act1_idx]
                     && !program.instructions[i]
                         .inputs
                         .iter()
