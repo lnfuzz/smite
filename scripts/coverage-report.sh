@@ -89,6 +89,23 @@ fi
 
 echo "Found $INPUT_COUNT input files in corpus"
 
+# Name for an input's coverage directory and log. AFL++ names contain ':' and
+# ',', which break docker's -v syntax and the comma-separated directory list
+# that LND's merge passes to go tool covdata.
+dir_name() {
+    local name="${1//:/_}"
+    echo "${name//,/_}"
+}
+
+# Inputs whose names differ only in ':' and ',' would share a directory.
+DUPLICATES=$(find "$CORPUS_DIR" -maxdepth 1 -type f -printf '%f\n' |
+    while read -r name; do dir_name "$name"; done | sort | uniq -d)
+if [ -n "$DUPLICATES" ]; then
+    echo "Error: inputs share a directory name after replacing ':' and ',':"
+    echo "$DUPLICATES"
+    exit 1
+fi
+
 # If docker runs as root, we need to set the --user flag to ensure the created
 # coverage report is accessible to the current user. For rootless docker, the
 # --user flag is unnecessary and causes permission issues.
@@ -136,8 +153,9 @@ has_coverage() {
     fi
 }
 
-# Runs a single corpus input through the scenario and collects coverage data.
-# The scenario's output goes to logs/input-N.log.
+# Runs a single corpus input through the scenario and collects coverage data
+# in covdata/<name>, where <name> is the input's dir_name. The scenario's
+# output goes to logs/<name>.log.
 #
 # Each input runs once. Replays with non-zero exits or missing coverage data are
 # reported as potential target bugs.
@@ -147,10 +165,11 @@ has_coverage() {
 # each input gets its own coverage subdirectory to avoid filename collisions
 # (CLN produces multiple profraw files per run for its subdaemon processes).
 run_input() {
-    local i="$1"
-    local input_name="$2"
-    local covdir="$OUTPUT_DIR/covdata/input-$i"
-    local log="$OUTPUT_DIR/logs/input-$i.log"
+    local input_name="$1"
+    local name
+    name=$(dir_name "$input_name")
+    local covdir="$OUTPUT_DIR/covdata/$name"
+    local log="$OUTPUT_DIR/logs/$name.log"
     local status=0
 
     mkdir "$covdir"
@@ -173,7 +192,7 @@ run_input() {
         # The scenario's first error line says why it failed.
         local reason
         reason=$(grep -m1 '^ERROR' "$log" | sed 's/^ERROR *\[[^]]*\] //')
-        local msg="input-$i ($input_name): $problem${reason:+: $reason}"
+        local msg="$input_name: $problem${reason:+: $reason}"
         echo "Warning: $msg" >&2
         echo "$msg" >> "$PROBLEMS"
     fi
@@ -187,10 +206,11 @@ if [ -z "$FIRST_INPUT" ]; then
     exit 1
 fi
 FIRST_NAME=$(basename "$FIRST_INPUT")
-run_input 0 "$FIRST_NAME"
+FIRST_DIR_NAME=$(dir_name "$FIRST_NAME")
+run_input "$FIRST_NAME"
 
-if ! has_coverage "$OUTPUT_DIR/covdata/input-0"; then
-    echo "Error: First input produced no coverage data (see $OUTPUT_DIR/logs/input-0.log)"
+if ! has_coverage "$OUTPUT_DIR/covdata/$FIRST_DIR_NAME"; then
+    echo "Error: First input produced no coverage data (see $OUTPUT_DIR/logs/$FIRST_DIR_NAME.log)"
     exit 1
 fi
 echo "Smoke test passed"
@@ -210,7 +230,7 @@ for input in "$CORPUS_DIR"/*; do
     fi
 
     # Run in background
-    run_input "$i" "$INPUT_NAME" &
+    run_input "$INPUT_NAME" &
     active_jobs=$((active_jobs + 1))
     i=$((i + 1))
 
