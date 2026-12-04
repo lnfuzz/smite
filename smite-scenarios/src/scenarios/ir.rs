@@ -132,7 +132,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
                 start.elapsed()
             );
         } else {
-            match ping_pong_checked(self.executor.conn_mut()) {
+            match ping_pong_checked(self.executor.conn_mut(), start) {
                 Ok(PingOutcome::Pong) => {
                     log::debug!("[{:?}] Target responded with pong", start.elapsed());
                 }
