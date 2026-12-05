@@ -552,6 +552,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
 
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs);
+                    record_send_shutdown(&mut self.channel_states, &sd);
                     let encoded = Message::Shutdown(sd).encode();
                     log::debug!(
                         "[{:?}] SendShutdown: {} bytes",
@@ -559,7 +560,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         encoded.len()
                     );
                     self.conn.send_message(&encoded)?;
-                    Some(Variable::SentShutdown)
+                    None
                 }
 
                 Operation::RecvAcceptChannel => {
@@ -611,6 +612,19 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         log::debug!("[{:?}] RecvChannelReady: received", start.elapsed());
                     }
                     None
+                }
+
+                Operation::RecvShutdown => {
+                    let mut scriptpubkey = Vec::new();
+                    if is_shutdown_expected(&self.channel_states) {
+                        log::debug!("[{:?}] RecvShutdown: waiting", start.elapsed());
+                        // `shutdown` is handled implicitly inside `recv_bolt`, so it is
+                        // already recorded into its channel's state.
+                        let sd = self.recv_bolt::<Shutdown>(RECV_IDLE_TIMEOUT)?;
+                        log::debug!("[{:?}] RecvShutdown: received", start.elapsed());
+                        scriptpubkey = sd.scriptpubkey;
+                    }
+                    Some(Variable::Bytes(scriptpubkey))
                 }
 
                 Operation::MineBlocks(v) => {
@@ -722,6 +736,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// This currently includes:
     /// - `channel_ready`
+    /// - `shutdown`
     ///
     /// # Errors
     ///
@@ -757,6 +772,20 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     funding_scid,
                     cr,
                 );
+                Ok(true)
+            }
+            Message::Shutdown(sd) => {
+                log::debug!("received shutdown on {}", sd.channel_id);
+                // TODO: judge received `shutdown`s with an oracle here. It must reject one:
+                // * for an untracked channel
+                // * for a channel whose `funding_signed` we haven't received yet
+                // * for a channel we already received a `shutdown` on
+                // * with a `scriptpubkey` in a form the negotiated features disallow
+                // * with a `scriptpubkey` differing from a non-zero-length upfront shutdown
+                //   script the target sent in `accept_channel` if both advertised the feature
+                // * sent while updates are pending on our commitment transaction, once we track
+                //   updates the target sends
+                record_recv_shutdown(&mut self.channel_states, sd);
                 Ok(true)
             }
             _ => Ok(false),
@@ -1436,6 +1465,16 @@ fn is_channel_ready_expected(
     })
 }
 
+/// Returns `true` if some tracked channel is awaiting a reply to our `shutdown`:
+/// we sent one there after both sides had sent `channel_ready`, and the target
+/// has not replied yet.
+fn is_shutdown_expected(channel_states: &HashMap<ChannelId, ChannelState>) -> bool {
+    // TODO: we only expect `shutdown` when no updates are outstanding
+    channel_states
+        .values()
+        .any(|state| state.is_shutdown_reply_expected && state.received_shutdown_script.is_none())
+}
+
 /// Records a sent `open_channel`, keyed by `temporary_channel_id`, so the
 /// funding flow can build commitments from the values actually put on the wire.
 ///
@@ -1577,6 +1616,47 @@ fn record_recv_channel_ready(
             commitment_number: 1,
         },
     );
+}
+
+/// Records a sent `shutdown`'s `scriptpubkey` in its channel's state, and
+/// expects a reply there if both sides have sent `channel_ready`.
+///
+/// The first script is kept: a target may ignore any `shutdown` after the
+/// first. A target may also ignore a `shutdown` it receives before both
+/// `channel_ready`s are exchanged, so a later one may be the first it replies
+/// to. A `shutdown` for a channel we do not track is not recorded, leaving no
+/// reply expected for it.
+fn record_send_shutdown(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    shutdown: &Shutdown,
+) {
+    if let Some(state) = channel_states.get_mut(&shutdown.channel_id) {
+        state
+            .sent_shutdown_script
+            .get_or_insert_with(|| shutdown.scriptpubkey.clone());
+        let sent_channel_ready = state.next_holder_per_commitment_point().is_some();
+        let received_channel_ready = state.received_channel_ready_point.is_some();
+        if sent_channel_ready && received_channel_ready {
+            state.is_shutdown_reply_expected = true;
+        }
+    }
+}
+
+/// Records a received `shutdown`'s `scriptpubkey` in its channel's state.
+///
+/// Only the first one is kept. A `shutdown` for a channel we do not track is not
+/// recorded.
+fn record_recv_shutdown(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    shutdown: &Shutdown,
+) {
+    if let Some(state) = channel_states.get_mut(&shutdown.channel_id) {
+        // TODO: a second `shutdown` on the same channel violates BOLT 2 and is dropped
+        // here unjudged until we have a shutdown oracle
+        state
+            .received_shutdown_script
+            .get_or_insert_with(|| shutdown.scriptpubkey.clone());
+    }
 }
 
 /// Extracts a field from a parsed `accept_channel` message.
