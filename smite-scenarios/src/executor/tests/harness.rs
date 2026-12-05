@@ -111,10 +111,6 @@ impl BitcoinRpc for MockBitcoinCli {
         self.utxos.retain(|u| !outpoints.contains(&u.outpoint));
     }
 
-    fn get_transaction_confirmations(&mut self, _txid: Txid) -> u32 {
-        self.confirmations
-    }
-
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition> {
         self.block_position_lookups.push(txid);
         if self.confirmations == 0 {
@@ -283,6 +279,11 @@ impl Fixture {
     /// Returns the transactions held outside Bitcoin Core's mempool.
     pub fn private_mempool(&self) -> &[(Txid, String)] {
         &self.executor.private_mempool
+    }
+
+    /// Returns the confirmations tracked for every broadcast transaction.
+    pub fn tx_confirmations(&self) -> &HashMap<Txid, u32> {
+        &self.executor.tx_confirmations
     }
 
     /// Returns the number of messages the executor sent.

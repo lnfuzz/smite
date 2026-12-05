@@ -30,7 +30,7 @@ use smite::violation::Violation;
 use super::targets::TargetRpc;
 use smite_ir::operation::{AcceptChannelField, InvoiceField};
 use smite_ir::{Operation, Program, Variable, VariableType};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// The timeout used when receiving messages from the target. We will wait this
@@ -91,11 +91,6 @@ pub trait BitcoinRpc {
     /// reusing the same coins.
     fn lock_utxos(&mut self, outpoints: &[OutPoint]);
 
-    /// Returns the number of confirmations for the transaction with the given
-    /// txid, or `0` if it is unconfirmed or unknown to the node.
-    #[must_use]
-    fn get_transaction_confirmations(&mut self, txid: Txid) -> u32;
-
     /// Returns the confirmed block position of the transaction with the given
     /// txid, or `None` if it is unconfirmed or unknown to the node.
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition>;
@@ -120,10 +115,6 @@ impl BitcoinRpc for BitcoinCli {
 
     fn lock_utxos(&mut self, outpoints: &[OutPoint]) {
         BitcoinCli::lock_utxos(self, outpoints);
-    }
-
-    fn get_transaction_confirmations(&mut self, txid: Txid) -> u32 {
-        BitcoinCli::get_transaction_confirmations(self, txid)
     }
 
     fn get_transaction_block_position(&mut self, txid: Txid) -> Option<TxBlockPosition> {
@@ -273,12 +264,8 @@ pub struct Executor<C, B, R> {
     /// transaction can change its raw hex, but the txid stays the same, so
     /// deduplication keys on the txid while the raw hex is what gets mined.
     private_mempool: Vec<(Txid, String)>,
-    /// Transactions broadcast but not yet mined. Unlike `private_mempool`,
-    /// which only holds what Bitcoin Core's mempool rejected, this tracks every
-    /// broadcast.
-    unmined_txids: HashSet<Txid>,
-    /// Transactions broadcast and since mined.
-    mined_txids: HashSet<Txid>,
+    /// Number of confirmations for every transaction broadcast by the executor.
+    tx_confirmations: HashMap<Txid, u32>,
 }
 
 impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
@@ -304,8 +291,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             revealed_pubkeys,
             revealed_scids: HashMap::new(),
             private_mempool: Vec::new(),
-            unmined_txids: HashSet::new(),
-            mined_txids: HashSet::new(),
+            tx_confirmations: HashMap::new(),
         }
     }
 
@@ -506,7 +492,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &instr.inputs,
                         &mut self.channel_states,
                         &mut self.negotiations,
-                        &self.mined_txids,
+                        &self.tx_confirmations,
                     );
                     let encoded = Message::FundingCreated(fc).encode();
                     log::debug!(
@@ -603,7 +589,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 }
 
                 Operation::RecvChannelReady => {
-                    if is_channel_ready_expected(&self.channel_states, &mut self.bitcoin_cli) {
+                    if is_channel_ready_expected(&self.channel_states, &self.tx_confirmations) {
                         log::debug!("[{:?}] RecvChannelReady: waiting", start.elapsed());
                         // `channel_ready` is handled implicitly inside
                         // `recv_bolt`, so no further handling is needed here.
@@ -622,7 +608,9 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         .collect();
                     self.bitcoin_cli.mine_blocks(*v, &private_mempool);
                     self.rpc.chain_sync();
-                    self.mined_txids.extend(self.unmined_txids.drain());
+                    for confirmations in self.tx_confirmations.values_mut() {
+                        *confirmations += u32::from(*v);
+                    }
                     log::debug!("[{:?}] MineBlocks: mined {} block(s)", start.elapsed(), v);
                     None
                 }
@@ -644,7 +632,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     {
                         self.private_mempool.push((txid, hex));
                     }
-                    self.unmined_txids.insert(txid);
+                    self.tx_confirmations.entry(txid).or_insert(0);
                     None
                 }
 
@@ -731,14 +719,16 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             Message::ChannelReady(cr) => {
                 log::debug!("received channel_ready on {}", cr.channel_id);
                 let channel = self.channel_states.get(&cr.channel_id);
-                // TODO: Both lookups below call `getrawtransaction`. Returning
-                // confirmations alongside the block position would save one RPC.
                 let funding_outpoint = channel
                     .filter(|c| c.is_funding_outpoint_valid)
                     .map(|c| c.config.funding_outpoint);
-                let funding_confirmations = funding_outpoint.map_or(0, |o| {
-                    self.bitcoin_cli.get_transaction_confirmations(o.txid)
-                });
+                let funding_confirmations = match funding_outpoint {
+                    Some(outpoint) => match self.tx_confirmations.get(&outpoint.txid) {
+                        Some(confirmations) => *confirmations,
+                        None => 0,
+                    },
+                    None => 0,
+                };
                 let funding_scid = funding_outpoint
                     .and_then(|o| lookup_short_channel_id(&mut self.bitcoin_cli, o));
                 ChannelReadyOracle.evaluate(&ChannelReadyContext {
@@ -929,8 +919,8 @@ fn build_open_channel(variables: &[Option<Variable>], inputs: &[usize]) -> OpenC
 ///
 /// Channel parameters are read from the negotiated `open_channel` and
 /// `accept_channel` messages recorded in `negotiations`, ensuring the
-/// commitment is built from the negotiated values. `mined_txids` is used to
-/// determine whether the funding transaction has already been mined.
+/// commitment is built from the negotiated values. `tx_confirmations` is used
+/// to determine whether the funding transaction has already been mined.
 ///
 /// If the negotiation for `temporary_channel_id` is incomplete, emits a
 /// `funding_created` with the derived outpoint and an all-zero signature.
@@ -946,7 +936,7 @@ fn build_funding_created(
     inputs: &[usize],
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     negotiations: &mut HashMap<TemporaryChannelId, PendingChannel>,
-    mined_txids: &HashSet<Txid>,
+    tx_confirmations: &HashMap<Txid, u32>,
 ) -> FundingCreated {
     let funding_tx = resolve_funding_transaction(variables, inputs[0]);
     let opener_funding_privkey_bytes = resolve_private_key(variables, inputs[1]);
@@ -1036,7 +1026,9 @@ fn build_funding_created(
                 holder,
                 commitments,
                 is_funding_outpoint_valid,
-                mined_txids.contains(&funding_outpoint.txid),
+                tx_confirmations
+                    .get(&funding_outpoint.txid)
+                    .is_some_and(|confirmations| *confirmations > 0),
                 sent_invalid_signature,
             )
         });
@@ -1424,15 +1416,18 @@ fn recv_non_ping(conn: &mut impl Connection, timeout: Duration) -> Result<Messag
 /// `accept_channel`).
 fn is_channel_ready_expected(
     channel_states: &HashMap<ChannelId, ChannelState>,
-    bitcoin_cli: &mut impl BitcoinRpc,
+    tx_confirmations: &HashMap<Txid, u32>,
 ) -> bool {
     channel_states.values().any(|state| {
+        let confirmations = match tx_confirmations.get(&state.config.funding_outpoint.txid) {
+            Some(confirmations) => *confirmations,
+            None => 0,
+        };
         state.received_channel_ready_point.is_none()
             && state.is_funding_outpoint_valid
             && !state.was_funding_mined_prematurely
             && !state.sent_invalid_signature
-            && bitcoin_cli.get_transaction_confirmations(state.config.funding_outpoint.txid)
-                >= state.config.minimum_depth
+            && confirmations >= state.config.minimum_depth
     })
 }
 
