@@ -26,6 +26,7 @@ Campaign settings are stored in a TOML file. See [`sample-campaign.toml`](sample
 | `tmux_session` | no       | Custom tmux session name; defaults to the campaign ID. Must not contain `:`, `.`, or `#`. |
 | `afl_env`      | no       | Extra environment variables passed to AFL++ instances.                                    |
 | `afl_flags`    | no       | Extra CLI flags appended to `afl-fuzz`.                                                   |
+| `nyx_log`      | no       | Write each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log` (default `false`). |
 
 ## Commands
 
