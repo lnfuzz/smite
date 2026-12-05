@@ -45,6 +45,10 @@ ENV PATH="${GOPATH}/bin:${PATH}"
 # Clone LND
 RUN git clone --depth 1 --branch ${LND_VERSION} https://github.com/lightningnetwork/lnd.git /lnd
 
+# Re-panic recovered gossiper failures so AFL++ records crashes.
+RUN sed -i '/^func (d \*AuthenticatedGossiper) finalizeGossipProcessing/,/^}$/ { /^}$/s|^}$|\tpanic(r)\n}| }' /lnd/discovery/gossiper.go && \
+    test "$(grep -c '^[[:space:]]*panic(r)$' /lnd/discovery/gossiper.go)" -eq 1
+
 # Download and install Bitcoin Core
 WORKDIR /tmp
 RUN wget https://bitcoincore.org/bin/bitcoin-core-${BITCOIN_VERSION}/bitcoin-${BITCOIN_VERSION}-x86_64-linux-gnu.tar.gz && \
