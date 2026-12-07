@@ -9,7 +9,9 @@
 #
 # This script:
 # 1. Builds (if needed) a coverage-instrumented Docker image
-# 2. Runs each corpus input through the target scenario
+# 2. Runs each corpus input through the target scenario, keeping its output
+#    in <output-dir>/logs/ and listing failed replays in
+#    <output-dir>/replay-problems.txt
 # 3. Merges coverage data and generates an HTML report
 #
 set -eu
@@ -114,8 +116,11 @@ if [ "${REBUILD:-}" = "1" ] || ! docker image inspect "$DOCKER_IMAGE" >/dev/null
 fi
 
 # Create output directories (remove old data to avoid mixing with previous runs)
-rm -rf "$OUTPUT_DIR/covdata" "$OUTPUT_DIR/merged" "$OUTPUT_DIR/html"
-mkdir -p "$OUTPUT_DIR/covdata"
+PROBLEMS="$OUTPUT_DIR/replay-problems.txt"
+rm -rf "$OUTPUT_DIR/covdata" "$OUTPUT_DIR/merged" "$OUTPUT_DIR/html" \
+    "$OUTPUT_DIR/logs" "$PROBLEMS"
+mkdir -p "$OUTPUT_DIR/covdata" "$OUTPUT_DIR/logs"
+touch "$PROBLEMS"
 # LND merge step writes to a separate merged directory
 [ "$TARGET" = "lnd" ] && mkdir -p "$OUTPUT_DIR/merged"
 
@@ -132,6 +137,10 @@ has_coverage() {
 }
 
 # Runs a single corpus input through the scenario and collects coverage data.
+# The scenario's output goes to logs/input-N.log.
+#
+# Each input runs once. Replays with non-zero exits or missing coverage data are
+# reported as potential target bugs.
 #
 # Note: We mount the entire corpus directory because AFL++ filenames contain
 # colons (e.g., id:000000,time:0) which conflict with Docker's -v syntax. Also
@@ -141,27 +150,33 @@ run_input() {
     local i="$1"
     local input_name="$2"
     local covdir="$OUTPUT_DIR/covdata/input-$i"
-    local max_retries=3
+    local log="$OUTPUT_DIR/logs/input-$i.log"
+    local status=0
 
-    for ((attempt=0; attempt<max_retries; attempt++)); do
-        rm -rf "$covdir"
-        mkdir "$covdir"
+    mkdir "$covdir"
+    docker run --rm "${DOCKER_USER[@]}" "${DOCKER_TMPFS[@]}" \
+        -v "$CORPUS_DIR:/corpus:ro" \
+        -v "$covdir:/covdata" \
+        -e SMITE_INPUT="/corpus/$input_name" \
+        "${COV_ENV[@]}" \
+        "$DOCKER_IMAGE" \
+        "$SCENARIO_BIN" >"$log" 2>&1 || status=$?
 
-        docker run --rm "${DOCKER_USER[@]}" "${DOCKER_TMPFS[@]}" \
-            -v "$CORPUS_DIR:/corpus:ro" \
-            -v "$covdir:/covdata" \
-            -e SMITE_INPUT="/corpus/$input_name" \
-            "${COV_ENV[@]}" \
-            "$DOCKER_IMAGE" \
-            "$SCENARIO_BIN" >/dev/null 2>&1 || true
-
-        has_coverage "$covdir" && return 0
-
-        # Retry with backoff
-        sleep $((attempt + 1))
-    done
-
-    echo "Warning: input-$i ($input_name) coverage may be incomplete after $max_retries attempts" >&2
+    local problem=""
+    if [ "$status" -ne 0 ]; then
+        problem="replay exited with status $status"
+    fi
+    if ! has_coverage "$covdir"; then
+        problem="${problem:+$problem, }no coverage data"
+    fi
+    if [ -n "$problem" ]; then
+        # The scenario's first error line says why it failed.
+        local reason
+        reason=$(grep -m1 '^ERROR' "$log" | sed 's/^ERROR *\[[^]]*\] //')
+        local msg="input-$i ($input_name): $problem${reason:+: $reason}"
+        echo "Warning: $msg" >&2
+        echo "$msg" >> "$PROBLEMS"
+    fi
 }
 
 # Run first input to verify the Docker image works.
@@ -175,7 +190,7 @@ FIRST_NAME=$(basename "$FIRST_INPUT")
 run_input 0 "$FIRST_NAME"
 
 if ! has_coverage "$OUTPUT_DIR/covdata/input-0"; then
-    echo "Error: First input produced no coverage data"
+    echo "Error: First input produced no coverage data (see $OUTPUT_DIR/logs/input-0.log)"
     exit 1
 fi
 echo "Smoke test passed"
@@ -341,3 +356,13 @@ case "$TARGET" in
         echo "Coverage report generated: $OUTPUT_DIR/html/index.html"
         ;;
 esac
+
+# Flag any replay problems to the user.
+PROBLEM_COUNT=$(wc -l < "$PROBLEMS")
+if [ "$PROBLEM_COUNT" -gt 0 ]; then
+    {
+        echo ""
+        echo "Warning: $PROBLEM_COUNT of $INPUT_COUNT inputs failed to replay cleanly:"
+        cat "$PROBLEMS"
+    } >&2
+fi
