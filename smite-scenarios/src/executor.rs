@@ -12,7 +12,8 @@ use smite::bolt::{
     ChannelReadyTlvs, ChannelUpdate, CommitmentSigned, CommitmentSignedTlvs, Features, FromMessage,
     FundingCreated, FundingSigned, Message, MessageType, NodeAnnouncement, OpenChannel,
     OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong, RevokeAndAck, ShortChannelId, Shutdown,
-    TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
+    TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFailHtlc, UpdateFailMalformedHtlc,
+    UpdateFulfillHtlc,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
@@ -772,6 +773,8 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// This currently includes:
     /// - `channel_ready`
+    /// - `update_fulfill_htlc`, `update_fail_htlc`, `update_fail_malformed_htlc`
+    /// - `commitment_signed`
     /// - `revoke_and_ack`
     ///
     /// # Errors
@@ -807,6 +810,22 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     funding_scid,
                     cr,
                 );
+                Ok(true)
+            }
+            Message::UpdateFulfillHtlc(uf) => {
+                record_recv_update_fulfill_htlc(&mut self.channel_states, uf)?;
+                Ok(true)
+            }
+            Message::UpdateFailHtlc(uf) => {
+                record_recv_update_fail_htlc(&mut self.channel_states, uf)?;
+                Ok(true)
+            }
+            Message::UpdateFailMalformedHtlc(ufm) => {
+                record_recv_update_fail_malformed_htlc(&mut self.channel_states, ufm)?;
+                Ok(true)
+            }
+            Message::CommitmentSigned(cs) => {
+                record_recv_commitment_signed(&mut self.channel_states, cs)?;
                 Ok(true)
             }
             Message::RevokeAndAck(ra) => {
@@ -1717,6 +1736,177 @@ fn record_recv_channel_ready(
             commitment_number: 1,
         },
     );
+}
+
+/// Records a received `update_fulfill_htlc` on the channel it identifies,
+/// queuing the fulfillment of the HTLC the holder offered with its `id` for the
+/// holder's next commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidUpdateFulfillHtlc`] if no channel state exists
+/// for the message's `channel_id`.
+fn record_recv_update_fulfill_htlc(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    update_fulfill_htlc: &UpdateFulfillHtlc,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `UpdateFulfillHtlcOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&update_fulfill_htlc.channel_id) else {
+        return Err(Violation::InvalidUpdateFulfillHtlc(
+            update_fulfill_htlc.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend this
+    // update before its last `commitment_signed`. Once we can send one, do not
+    // queue it again if we already recorded it.
+    //
+    // TODO: Check in `UpdateFulfillHtlcOracle` that the HTLC is irrevocably
+    // committed and that `payment_preimage` matches its `payment_hash`.
+    let offerer = state.holder.side;
+    state.queue_update(CommitmentUpdate::FulfillHtlc {
+        id: update_fulfill_htlc.id,
+        offerer,
+    });
+
+    Ok(())
+}
+
+/// Records a received `update_fail_htlc` on the channel it identifies, queuing
+/// the failure of the HTLC the holder offered with its `id` for the holder's
+/// next commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidUpdateFailHtlc`] if no channel state exists for
+/// the message's `channel_id`.
+fn record_recv_update_fail_htlc(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    update_fail_htlc: &UpdateFailHtlc,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `UpdateFailHtlcOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&update_fail_htlc.channel_id) else {
+        return Err(Violation::InvalidUpdateFailHtlc(
+            update_fail_htlc.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend this
+    // update before its last `commitment_signed`. Once we can send one, do not
+    // queue it again if we already recorded it.
+    //
+    // TODO: Check in `UpdateFailHtlcOracle` that the HTLC is irrevocably
+    // committed.
+    let offerer = state.holder.side;
+    state.queue_update(CommitmentUpdate::FailHtlc {
+        id: update_fail_htlc.id,
+        offerer,
+    });
+
+    Ok(())
+}
+
+/// Records a received `update_fail_malformed_htlc` on the channel it
+/// identifies, queuing the failure of the HTLC the holder offered with its `id`
+/// for the holder's next commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidUpdateFailMalformedHtlc`] if no channel state
+/// exists for the message's `channel_id`.
+fn record_recv_update_fail_malformed_htlc(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    update_fail_malformed_htlc: &UpdateFailMalformedHtlc,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `UpdateFailMalformedHtlcOracle` once we have
+    // it.
+    let Some(state) = channel_states.get_mut(&update_fail_malformed_htlc.channel_id) else {
+        return Err(Violation::InvalidUpdateFailMalformedHtlc(
+            update_fail_malformed_htlc.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend this
+    // update before its last `commitment_signed`. Once we can send one, do not
+    // queue it again if we already recorded it.
+    //
+    // TODO: Check in `UpdateFailMalformedHtlcOracle` that the HTLC is
+    // irrevocably committed and that `failure_code` has the `BADONION` bit.
+    let offerer = state.holder.side;
+    state.queue_update(CommitmentUpdate::FailHtlc {
+        id: update_fail_malformed_htlc.id,
+        offerer,
+    });
+
+    Ok(())
+}
+
+/// Records a received `commitment_signed` on the channel it identifies,
+/// advancing the holder's commitment to its next commitment number with the
+/// updates queued for it applied, onto the holder's next per-commitment point,
+/// and checks that it signs that commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidCommitmentSigned`] if no channel state exists
+/// for the message's `channel_id`, if the holder has not revealed the
+/// per-commitment point it signs, if an update it commits cannot be applied,
+/// or if its signatures are not valid for the holder's commitment.
+fn record_recv_commitment_signed(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    commitment_signed: &CommitmentSigned,
+) -> Result<(), Violation> {
+    // TODO: Move these checks into `CommitmentSignedOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&commitment_signed.channel_id) else {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend its last
+    // `commitment_signed`. Once we can send one, leave the state untouched if we
+    // already recorded the one it resends.
+    //
+    // The target can build the holder's next commitment only from the
+    // per-commitment point our `channel_ready` or `revoke_and_ack` revealed.
+    let Some(point) = state.holder_next_per_commitment_point.take() else {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            "received before the holder revealed the per-commitment point it signs".to_string(),
+        ));
+    };
+
+    // Our own updates here already applied to the target's commitment, so one
+    // that fails is the target's, e.g. resolving an HTLC not on ours.
+    let holder_side = state.holder.side;
+    if let Err(e) = state.commit_updates(holder_side) {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            format!("cannot apply the updates it commits: {e}"),
+        ));
+    }
+    state.commitments.advance_commitment_number(holder_side);
+    state
+        .commitments
+        .update_per_commitment_point(holder_side, point);
+
+    if !state.config.verify_counterparty_signatures(
+        &state.commitments,
+        &state.holder,
+        &commitment_signed.signature,
+        &commitment_signed.htlc_signatures,
+    ) {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            "signatures are not valid for the holder's commitment".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Records a received `revoke_and_ack`'s `next_per_commitment_point` as the

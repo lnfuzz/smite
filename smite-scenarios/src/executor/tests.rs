@@ -2349,6 +2349,167 @@ fn execute_recv_implicit_revoke_and_ack_unknown_channel() {
     assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
 }
 
+#[test]
+fn execute_recv_implicit_update_fulfill_htlc_unknown_channel() {
+    // No channel is tracked, so an `update_fulfill_htlc` received while waiting
+    // for `accept_channel` is a violation.
+    let err = Fixture::new()
+        .queue(&update_fulfill_htlc_reply())
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    let ExecuteError::Violation(Violation::InvalidUpdateFulfillHtlc(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
+}
+
+#[test]
+fn execute_recv_implicit_update_fail_htlc_unknown_channel() {
+    // No channel is tracked, so an `update_fail_htlc` received while waiting
+    // for `accept_channel` is a violation.
+    let err = Fixture::new()
+        .queue(&update_fail_htlc_reply())
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    let ExecuteError::Violation(Violation::InvalidUpdateFailHtlc(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
+}
+
+#[test]
+fn execute_recv_implicit_update_fail_malformed_htlc_unknown_channel() {
+    // No channel is tracked, so an `update_fail_malformed_htlc` received while
+    // waiting for `accept_channel` is a violation.
+    let err = Fixture::new()
+        .queue(&update_fail_malformed_htlc_reply())
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    let ExecuteError::Violation(Violation::InvalidUpdateFailMalformedHtlc(id, reason)) = &err
+    else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
+}
+
+#[test]
+fn execute_recv_implicit_commitment_signed_unknown_channel() {
+    // No channel is tracked, so a `commitment_signed` received while waiting
+    // for `accept_channel` is a violation.
+    let err = Fixture::new()
+        .queue(&add_htlc_commitment_signed_reply())
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    let ExecuteError::Violation(Violation::InvalidCommitmentSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
+}
+
+#[test]
+fn execute_recv_commitment_signed_before_holder_point() {
+    // We never sent `channel_ready`, so the target has no point of ours to
+    // sign the holder's next commitment with.
+    let err = recv_funding_signed_fixture()
+        .queue(&add_htlc_commitment_signed_reply())
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&recv_channel_ready_program(6));
+
+    let ExecuteError::Violation(Violation::InvalidCommitmentSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(
+        reason.contains("received before the holder revealed the per-commitment point it signs")
+    );
+}
+
+#[test]
+fn execute_recv_commitment_signed_fulfills_unknown_htlc() {
+    // The target fulfills an HTLC we never offered, which the holder's
+    // commitment cannot apply. That fails before the signatures are checked, so
+    // any `commitment_signed` does.
+    let err = recv_funding_signed_fixture()
+        .queue(&update_fulfill_htlc_reply())
+        .queue(&add_htlc_commitment_signed_reply())
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&exchange_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidCommitmentSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "cannot apply the updates it commits: {}",
+        CommitmentError::HtlcNotFound
+    )));
+}
+
+#[test]
+fn execute_recv_commitment_signed_fails_unknown_htlc() {
+    // The target fails an HTLC we never offered, which the holder's commitment
+    // cannot apply. That fails before the signatures are checked, so any
+    // `commitment_signed` does.
+    let err = recv_funding_signed_fixture()
+        .queue(&update_fail_htlc_reply())
+        .queue(&add_htlc_commitment_signed_reply())
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&exchange_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidCommitmentSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "cannot apply the updates it commits: {}",
+        CommitmentError::HtlcNotFound
+    )));
+}
+
+#[test]
+fn execute_recv_commitment_signed_fails_malformed_unknown_htlc() {
+    // The target fails as malformed an HTLC we never offered, which the
+    // holder's commitment cannot apply. That fails before the signatures are
+    // checked, so any `commitment_signed` does.
+    let err = recv_funding_signed_fixture()
+        .queue(&update_fail_malformed_htlc_reply())
+        .queue(&add_htlc_commitment_signed_reply())
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&exchange_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidCommitmentSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "cannot apply the updates it commits: {}",
+        CommitmentError::HtlcNotFound
+    )));
+}
+
+#[test]
+fn execute_recv_commitment_signed_invalid_signature() {
+    // The target signs our commitment with an HTLC we never offered.
+    let err = recv_funding_signed_fixture()
+        .queue(&add_htlc_commitment_signed_reply())
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&exchange_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidCommitmentSigned(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("signatures are not valid for the holder's commitment"));
+}
+
 // -- extract_accept_channel_field tests --
 
 // TODO: Once we can actually construct and send accept_channel messages, it

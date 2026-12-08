@@ -11,6 +11,9 @@ use smite::bolt::{Message, MessageType};
 /// - `channel_ready`: `alias` if present
 /// - `shutdown`: `scriptpubkey`
 /// - `update_add_htlc`: `id`, `amount_msat`, `payment_hash`, `cltv_expiry`
+/// - `update_fulfill_htlc`: `id`, `payment_preimage`
+/// - `update_fail_htlc`: `id`
+/// - `update_fail_malformed_htlc`: `id`, `failure_code` in hex
 /// - `commitment_signed`: `num_htlcs`
 /// - `error`, `warning`, `tx_abort`: `data`, quoted and escaped
 #[must_use]
@@ -79,6 +82,15 @@ fn details(msg: &Message) -> Vec<String> {
             format!("payment_hash={}", hex::encode(add.payment_hash)),
             format!("cltv_expiry={}", add.cltv_expiry),
         ],
+        Message::UpdateFulfillHtlc(uf) => vec![
+            format!("id={}", uf.id),
+            format!("payment_preimage={}", hex::encode(uf.payment_preimage)),
+        ],
+        Message::UpdateFailHtlc(uf) => vec![format!("id={}", uf.id)],
+        Message::UpdateFailMalformedHtlc(ufm) => vec![
+            format!("id={}", ufm.id),
+            format!("failure_code={:#06x}", ufm.failure_code),
+        ],
         Message::CommitmentSigned(cs) => {
             vec![format!("num_htlcs={}", cs.htlc_signatures.len())]
         }
@@ -98,14 +110,15 @@ fn data_field(data: &[u8]) -> String {
 mod tests {
     use super::{describe, describe_encoded};
     use bitcoin::Txid;
-    use bitcoin::hashes::Hash;
+    use bitcoin::hashes::{Hash, sha256};
     use bitcoin::secp256k1::ecdsa::Signature;
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
     use smite::bolt::{
         CHANNEL_ID_SIZE, COMPACT_SIGNATURE_SIZE, ChannelId, ChannelReady, ChannelReadyTlvs,
         CommitmentSigned, CommitmentSignedTlvs, Error, FundingCreated, Message,
         PAYMENT_ONION_PACKET_SIZE, Ping, SHA256_HASH_SIZE, ShortChannelId, Shutdown, TXID_SIZE,
-        TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, Warning,
+        TxAbort, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFailHtlc, UpdateFailHtlcTlvs,
+        UpdateFailMalformedHtlc, UpdateFulfillHtlc, UpdateFulfillHtlcTlvs, Warning,
     };
 
     const CHANNEL_ID: ChannelId = ChannelId::new([0x11; CHANNEL_ID_SIZE]);
@@ -181,6 +194,44 @@ mod tests {
                  payment_hash={}, cltv_expiry=144",
                 channel_id_hex(),
                 "33".repeat(SHA256_HASH_SIZE)
+            )
+        );
+    }
+
+    #[test]
+    fn describes_htlc_resolution_fields() {
+        let channel_id = channel_id_hex();
+        assert_eq!(
+            describe(&Message::UpdateFulfillHtlc(UpdateFulfillHtlc {
+                channel_id: CHANNEL_ID,
+                id: 3,
+                payment_preimage: [0x44; 32],
+                tlvs: UpdateFulfillHtlcTlvs::default(),
+            })),
+            format!(
+                "update_fulfill_htlc(130): channel_id={channel_id}, id=3, payment_preimage={}",
+                "44".repeat(32)
+            )
+        );
+        assert_eq!(
+            describe(&Message::UpdateFailHtlc(UpdateFailHtlc {
+                channel_id: CHANNEL_ID,
+                id: 4,
+                reason: vec![0x55; 32],
+                tlvs: UpdateFailHtlcTlvs::default(),
+            })),
+            format!("update_fail_htlc(131): channel_id={channel_id}, id=4")
+        );
+        assert_eq!(
+            describe(&Message::UpdateFailMalformedHtlc(UpdateFailMalformedHtlc {
+                channel_id: CHANNEL_ID,
+                id: 5,
+                sha256_of_onion: sha256::Hash::from_byte_array([0x66; SHA256_HASH_SIZE]),
+                // BADONION | PERM | 5, `invalid_onion_hmac`.
+                failure_code: 0xc005,
+            })),
+            format!(
+                "update_fail_malformed_htlc(135): channel_id={channel_id}, id=5, failure_code=0xc005"
             )
         );
     }
