@@ -9,7 +9,7 @@
 
 use super::harness::{
     PointSource, SampleOpenChannel, SampleUpdateAddHtlc, TEMPORARY_CHANNEL_ID, acceptor_funding_sk,
-    funded_open_channel, opener_funding_sk, second_funded_open_channel,
+    funded_open_channel, opener_funding_sk, sample_secret_key, second_funded_open_channel,
 };
 use crate::executor::*;
 use smite_ir::Instruction;
@@ -372,7 +372,10 @@ pub fn recv_channel_ready_program(confirmations: u8) -> Program {
 /// Sends a `channel_ready` without an alias on the `ChannelId` variable
 /// `channel_id`.
 pub fn send_channel_ready(b: &mut ProgramBuilder, channel_id: usize) {
-    let privkey = b.append(Operation::LoadPrivateKey([0x07; 32]), &[]);
+    let privkey = b.append(
+        Operation::LoadPrivateKey(sample_secret_key(11).secret_bytes()),
+        &[],
+    );
     let point = b.append(Operation::DerivePoint, &[privkey]);
     let alias = b.append(Operation::LoadShortChannelId(0), &[]);
     b.append(
@@ -381,6 +384,18 @@ pub fn send_channel_ready(b: &mut ProgramBuilder, channel_id: usize) {
         },
         &[channel_id, point, alias],
     );
+}
+
+/// A program that funds a channel, mines to its `minimum_depth`, sends
+/// [`send_channel_ready`]'s `channel_ready`, and receives the target's.
+pub fn exchange_channel_ready_program() -> Program {
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_channel_ready(&mut b, funded.channel_id);
+    b.append(Operation::RecvChannelReady, &[]);
+
+    b.build()
 }
 
 // -- shutdown --
