@@ -1798,6 +1798,509 @@ fn execute_send_commitment_signed_waits_for_two_revoke_and_acks() {
 }
 
 #[test]
+fn execute_send_revoke_and_ack_unknown_channel() {
+    let channel_id = ChannelId::new([0x7a; 32]);
+    // No channel exists for this channel_id, but still send the
+    // `revoke_and_ack` to exercise the target's handling of unknown channels.
+    let mut b = ProgramBuilder::new();
+    let channel_id_var = b.append(Operation::LoadChannelId(channel_id.0), &[]);
+    send_revoke_and_ack(
+        &mut b,
+        channel_id_var,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    assert_eq!(fx.sent_len(), 1);
+    let ra: RevokeAndAck = fx.sent(0);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id,
+            per_commitment_secret: opener_funding_sk().secret_bytes(),
+            next_per_commitment_point: sample_pubkey(12),
+        }
+    );
+    assert!(fx.channel_states().is_empty());
+}
+
+#[test]
+fn execute_send_revoke_and_ack_before_channel_ready() {
+    // Our dust HTLC awaits the target's `revoke_and_ack`, but with none of our
+    // points revealed the target cannot sign back, so nothing is waited for.
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel_with(&mut b, &unpushed_open_channel());
+    send_update_add_htlc(&mut b, funded.channel_id, &dust_update_add_htlc());
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+    send_channel_ready(&mut b, funded.channel_id);
+
+    let mut fx = recv_unpushed_funding_signed_fixture();
+    fx.run(&b.build());
+
+    let ra: RevokeAndAck = fx.sent(4);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: opener_funding_sk().secret_bytes(),
+            next_per_commitment_point: sample_pubkey(12),
+        }
+    );
+
+    // It is not owed, so the point our later `channel_ready` reveals stands.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(11))
+    );
+
+    // Nothing was received: the holder's commitment is still the initial one,
+    // and our HTLC still awaits the target's `revoke_and_ack`.
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 0);
+    assert_eq!(
+        commitment.per_commitment_point,
+        unpushed_open_channel().message.first_per_commitment_point
+    );
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_commit
+            .is_empty()
+    );
+    let pending_revoke = &state.counterparty_commitment_updates().pending_revoke;
+    assert_eq!(pending_revoke.len(), 1);
+    assert_eq!(pending_revoke[0].len(), 1);
+}
+
+#[test]
+fn execute_send_revoke_and_ack_not_owed_after_channel_ready() {
+    // With `channel_ready` exchanged, the target can sign, but our HTLC is not
+    // yet signed, so nothing is owed or waited for.
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+    send_channel_ready(&mut b, funded.channel_id);
+    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+
+    let (mut fx, _) = recv_channel_ready_fixture();
+    fx.run(&b.build());
+
+    let ra: RevokeAndAck = fx.sent(4);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: opener_funding_sk().secret_bytes(),
+            next_per_commitment_point: sample_pubkey(12),
+        }
+    );
+
+    // It is not owed, so the point our `channel_ready` revealed stands.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(11))
+    );
+
+    // Nothing was received: the holder's commitment is still the initial one,
+    // and our unsigned HTLC stays queued for the target's commitment.
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 0);
+    assert_eq!(
+        commitment.per_commitment_point,
+        funded_open_channel().message.first_per_commitment_point
+    );
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert_eq!(
+        state.counterparty_commitment_updates().pending_commit.len(),
+        1
+    );
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_revoke
+            .is_empty()
+    );
+}
+
+#[test]
+fn execute_send_revoke_and_ack_waits_for_commitment_signed() {
+    // Signing the second `commitment_signed` reads the target's
+    // `revoke_and_ack`, queuing our HTLC for the holder's commitment, so our
+    // `revoke_and_ack` waits for the target's `commitment_signed` adding it.
+    let mut b = ProgramBuilder::new();
+    let funded = sign_sample_htlc(&mut b);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+
+    let mut fx = recv_add_htlc_commitment_reply_fixture();
+    fx.run(&b.build());
+
+    // The drain read the target's `commitment_signed`.
+    assert_eq!(fx.queued_len(), 0);
+
+    // The target's `commitment_signed` adds our HTLC to the holder's
+    // commitment 1, on the point our `channel_ready` revealed.
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 1);
+    assert_eq!(commitment.per_commitment_point, sample_pubkey(11));
+    assert_eq!(commitment.htlcs, vec![sample_update_add_htlc().htlc()]);
+
+    // Revoking commitment 0 records our next point, and drops our own HTLC
+    // rather than queuing it back for the target.
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(12))
+    );
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_commit
+            .is_empty()
+    );
+
+    // Our last `commitment_signed`'s empty batch awaits the target's
+    // `revoke_and_ack`.
+    let pending_revoke = &state.counterparty_commitment_updates().pending_revoke;
+    assert_eq!(pending_revoke.len(), 1);
+    assert!(pending_revoke[0].is_empty());
+
+    let ra: RevokeAndAck = fx.sent(6);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: opener_funding_sk().secret_bytes(),
+            next_per_commitment_point: sample_pubkey(12),
+        }
+    );
+}
+
+#[test]
+fn execute_send_revoke_and_ack_after_received_commitment_signed() {
+    // Signing the third `commitment_signed` receives the target's
+    // `commitment_signed` adding our HTLC before its second `revoke_and_ack`,
+    // so the owed `revoke_and_ack` is sent without waiting.
+    let mut b = ProgramBuilder::new();
+    let funded = sign_sample_htlc(&mut b);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+
+    let mut fx = recv_add_htlc_commitment_reply_fixture().queue(&revoke_and_ack_reply(
+        sample_secret_key(7),
+        sample_pubkey(9),
+    ));
+    fx.run(&b.build());
+
+    // Signing read the target's `commitment_signed` before our
+    // `revoke_and_ack`.
+    assert_eq!(fx.queued_len(), 0);
+
+    // The target's `commitment_signed` adds our HTLC to the holder's
+    // commitment 1, on the point our `channel_ready` revealed.
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 1);
+    assert_eq!(commitment.per_commitment_point, sample_pubkey(11));
+    assert_eq!(commitment.htlcs, vec![sample_update_add_htlc().htlc()]);
+
+    // Revoking commitment 0 records our next point, and drops our own HTLC
+    // rather than queuing it back for the target.
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(12))
+    );
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_commit
+            .is_empty()
+    );
+
+    // Our last `commitment_signed`'s empty batch awaits the target's
+    // `revoke_and_ack`.
+    let pending_revoke = &state.counterparty_commitment_updates().pending_revoke;
+    assert_eq!(pending_revoke.len(), 1);
+    assert!(pending_revoke[0].is_empty());
+
+    let ra: RevokeAndAck = fx.sent(7);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: opener_funding_sk().secret_bytes(),
+            next_per_commitment_point: sample_pubkey(12),
+        }
+    );
+}
+
+#[test]
+fn execute_send_revoke_and_ack_waits_for_revoke_and_ack() {
+    // Our HTLC awaits the target's `revoke_and_ack`, after which the target owes
+    // the `commitment_signed` adding it, so our `revoke_and_ack` waits for both.
+    let mut b = ProgramBuilder::new();
+    commit_sample_htlc(&mut b);
+
+    let mut fx = recv_add_htlc_commitment_reply_fixture();
+    fx.run(&b.build());
+
+    // The drain read the target's `revoke_and_ack` and `commitment_signed`.
+    assert_eq!(fx.queued_len(), 0);
+
+    // The target's `commitment_signed` adds our HTLC to the holder's
+    // commitment 1, on the point our `channel_ready` revealed.
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 1);
+    assert_eq!(commitment.per_commitment_point, sample_pubkey(11));
+    assert_eq!(commitment.htlcs, vec![sample_update_add_htlc().htlc()]);
+
+    // Revoking commitment 0 records our next point, and drops our own HTLC
+    // rather than queuing it back for the target.
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(12))
+    );
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_commit
+            .is_empty()
+    );
+
+    // The target's `revoke_and_ack` no longer leaves our HTLC awaiting it.
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_revoke
+            .is_empty()
+    );
+
+    let ra: RevokeAndAck = fx.sent(5);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: opener_funding_sk().secret_bytes(),
+            next_per_commitment_point: sample_pubkey(12),
+        }
+    );
+}
+
+#[test]
+fn execute_send_revoke_and_ack_waits_for_htlc_resolution() {
+    // Our HTLC is irrevocably committed, so the `revoke_and_ack` waits for the
+    // target to resolve it, here by fulfilling it.
+    let mut b = ProgramBuilder::new();
+    resolve_sample_htlc(&mut b);
+
+    let mut fx = recv_fulfill_htlc_fixture();
+    fx.run(&b.build());
+
+    // The drain read the fulfillment and its `commitment_signed`.
+    assert_eq!(fx.queued_len(), 0);
+
+    // The target's `commitment_signed` commits the received fulfillment,
+    // settling our HTLC to it on the holder's commitment 2, on the point our
+    // previous `revoke_and_ack` revealed.
+    let htlc = sample_update_add_htlc();
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 2);
+    assert_eq!(commitment.per_commitment_point, sample_pubkey(12));
+    assert_eq!(commitment.htlcs, Vec::<Htlc>::new());
+    assert_eq!(
+        commitment.acceptor_balance_msat,
+        funded_open_channel().message.push_msat + htlc.amount_msat
+    );
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+
+    // Revoking commitment 1 records our next point and queues the fulfillment
+    // for the target.
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(13))
+    );
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    let pending = &state.counterparty_commitment_updates().pending_commit;
+    assert_eq!(pending.len(), 1);
+    let CommitmentUpdate::FulfillHtlc { id, offerer } = pending[0] else {
+        panic!("expected a queued HTLC fulfillment");
+    };
+    assert_eq!(id, htlc.id);
+    assert_eq!(offerer, Side::Opener);
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_revoke
+            .is_empty()
+    );
+
+    let ra: RevokeAndAck = fx.sent(6);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: sample_secret_key(11).secret_bytes(),
+            next_per_commitment_point: sample_pubkey(13),
+        }
+    );
+}
+
+#[test]
+fn execute_send_revoke_and_ack_not_owed_after_htlc_resolution() {
+    // Our fulfilled HTLC is off the holder's commitment, though still on the
+    // target's, so nothing is owed or waited for.
+    let mut b = ProgramBuilder::new();
+    let funded = resolve_sample_htlc(&mut b);
+    send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        sample_secret_key(12),
+        sample_secret_key(14),
+    );
+
+    let mut fx = recv_fulfill_htlc_fixture();
+    fx.run(&b.build());
+
+    let ra: RevokeAndAck = fx.sent(7);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: sample_secret_key(12).secret_bytes(),
+            next_per_commitment_point: sample_pubkey(14),
+        }
+    );
+
+    // It is not owed, so the point our previous `revoke_and_ack` revealed
+    // stands.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(13))
+    );
+
+    // Nothing was received: the holder's commitment is still 2, and the
+    // fulfillment stays queued for the target's commitment.
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 2);
+    assert_eq!(commitment.per_commitment_point, sample_pubkey(12));
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_revoke
+            .is_empty()
+    );
+    let pending = &state.counterparty_commitment_updates().pending_commit;
+    assert_eq!(pending.len(), 1);
+    let CommitmentUpdate::FulfillHtlc { id, offerer } = pending[0] else {
+        panic!("expected a queued HTLC fulfillment");
+    };
+    assert_eq!(id, sample_update_add_htlc().id);
+    assert_eq!(offerer, Side::Opener);
+}
+
+#[test]
+fn execute_send_revoke_and_ack_not_owed_after_signing_resolution() {
+    // Our `commitment_signed` commits the target's fulfillment, which the target
+    // only revokes, so nothing is owed or waited for.
+    let mut b = ProgramBuilder::new();
+    let funded = resolve_sample_htlc(&mut b);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        sample_secret_key(12),
+        sample_secret_key(14),
+    );
+
+    let mut fx = recv_fulfill_htlc_fixture();
+    fx.run(&b.build());
+
+    let ra: RevokeAndAck = fx.sent(8);
+    assert_eq!(
+        ra,
+        RevokeAndAck {
+            channel_id: funding_channel_id(),
+            per_commitment_secret: sample_secret_key(12).secret_bytes(),
+            next_per_commitment_point: sample_pubkey(14),
+        }
+    );
+
+    // It is not owed, so the point our previous `revoke_and_ack` revealed
+    // stands.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(13))
+    );
+
+    // Nothing was received: the holder's commitment is still 2, and the
+    // fulfillment our `commitment_signed` committed awaits the target's
+    // `revoke_and_ack`.
+    let commitment = state.holder_commitment_state();
+    assert_eq!(commitment.commitment_number, 2);
+    assert_eq!(commitment.per_commitment_point, sample_pubkey(12));
+    assert!(state.holder_commitment_updates().pending_commit.is_empty());
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_commit
+            .is_empty()
+    );
+    let pending_revoke = &state.counterparty_commitment_updates().pending_revoke;
+    assert_eq!(pending_revoke.len(), 1);
+    assert_eq!(pending_revoke[0].len(), 1);
+    let CommitmentUpdate::FulfillHtlc { id, offerer } = pending_revoke[0][0] else {
+        panic!("expected one HTLC fulfillment awaiting revocation");
+    };
+    assert_eq!(id, sample_update_add_htlc().id);
+    assert_eq!(offerer, Side::Opener);
+}
+
+#[test]
 fn execute_send_shutdown() {
     let channel_id = ChannelId::new([0x7a; 32]);
     let script = ShutdownScriptVariant::P2wpkh([0xab; 20]);
@@ -2328,6 +2831,45 @@ fn execute_recv_channel_ready_rejects_reused_our_channel_ready_pubkey() {
     assert!(reason.contains(&format!(
         "second_per_commitment_point {reused} reuses our key from instruction {sent_channel_ready}"
     )));
+}
+
+#[test]
+fn execute_recv_channel_ready_rejects_reused_our_revoke_and_ack_pubkey() {
+    let reused = sample_pubkey(12);
+
+    // Send a `revoke_and_ack` revealing a point we hold the secret for, then
+    // the target's `channel_ready` reuses it.
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_channel_ready(&mut b, funded.channel_id);
+    let sent_revoke_and_ack = send_revoke_and_ack(
+        &mut b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+    b.append(Operation::RecvChannelReady, &[]);
+
+    let mut fx = recv_funding_signed_fixture().queue(&channel_ready_reply(reused));
+    let err = fx.run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidChannelReady(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains(&format!(
+        "second_per_commitment_point {reused} reuses our key from instruction {sent_revoke_and_ack}"
+    )));
+
+    // With no `commitment_signed` from the target, our `revoke_and_ack`s are
+    // not owed and leave the holder's point untouched.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(state.holder_commitment_state().commitment_number, 0);
+    assert_eq!(
+        state.holder_next_per_commitment_point,
+        Some(sample_pubkey(11))
+    );
 }
 
 #[test]

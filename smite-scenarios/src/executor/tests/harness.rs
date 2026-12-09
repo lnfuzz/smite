@@ -699,6 +699,23 @@ pub fn add_htlc_commitment_signed_reply() -> Message {
     })
 }
 
+/// The target's `commitment_signed` fulfilling [`sample_update_add_htlc`] on
+/// the holder's commitment 2.
+pub fn fulfill_htlc_commitment_signed_reply() -> Message {
+    commitment_signed_reply(|commitments| {
+        let htlc = sample_update_add_htlc().htlc();
+        commitments
+            .add_htlc(Side::Opener, htlc)
+            .expect("HTLC within the opener's balance");
+        commitments
+            .fulfill_htlc(Side::Opener, htlc.id, htlc.offerer)
+            .expect("HTLC in flight");
+        commitments.advance_commitment_number(Side::Opener);
+        commitments.advance_commitment_number(Side::Opener);
+        commitments.update_per_commitment_point(Side::Opener, sample_pubkey(12));
+    })
+}
+
 /// The target's `update_fulfill_htlc` for the HTLC the holder offered on the
 /// funding flow's channel, revealing [`SAMPLE_PAYMENT_PREIMAGE`].
 pub fn update_fulfill_htlc_reply() -> Message {
@@ -760,6 +777,27 @@ pub fn recv_channel_ready_fixture() -> (Fixture, PublicKey) {
     let fx = recv_funding_signed_fixture().queue(&channel_ready_reply(target_pcp));
 
     (fx, target_pcp)
+}
+
+/// A [`recv_channel_ready_fixture`] with the target's `revoke_and_ack` and
+/// `commitment_signed` responses to our `commitment_signed` adding
+/// [`sample_update_add_htlc`].
+pub fn recv_add_htlc_commitment_reply_fixture() -> Fixture {
+    let (fx, _) = recv_channel_ready_fixture();
+    fx.queue(&revoke_and_ack_reply(
+        sample_secret_key(10),
+        sample_pubkey(8),
+    ))
+    .queue(&add_htlc_commitment_signed_reply())
+}
+
+/// A [`recv_add_htlc_commitment_reply_fixture`] with the target's
+/// `update_fulfill_htlc` for [`sample_update_add_htlc`] and the
+/// `commitment_signed` committing it queued too.
+pub fn recv_fulfill_htlc_fixture() -> Fixture {
+    recv_add_htlc_commitment_reply_fixture()
+        .queue(&update_fulfill_htlc_reply())
+        .queue(&fulfill_htlc_commitment_signed_reply())
 }
 
 /// The `open_channel` of the funding flow, with all six pubkeys derived from

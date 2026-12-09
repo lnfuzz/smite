@@ -249,6 +249,14 @@ pub enum Operation {
     /// Inputs (1):
     ///   0: `channel_id` (`ChannelId`)
     SendCommitmentSigned,
+    /// Build and send a `revoke_and_ack` message (BOLT 2, type 133), revoking
+    /// the channel's previous commitment.
+    ///
+    /// Inputs (3):
+    ///   0: `channel_id` (`ChannelId`)
+    ///   1: `per_commitment_secret` (`PrivateKey`)
+    ///   2: `next_per_commitment_point` (`Point`)
+    SendRevokeAndAck,
     /// Build and send a `shutdown` message (BOLT 2, type 38).
     /// Produces a `SentShutdown` variable.
     ///
@@ -637,6 +645,7 @@ impl fmt::Display for Operation {
             }
             Self::SendUpdateAddHtlc => write!(f, "SendUpdateAddHtlc"),
             Self::SendCommitmentSigned => write!(f, "SendCommitmentSigned"),
+            Self::SendRevokeAndAck => write!(f, "SendRevokeAndAck"),
             Self::SendShutdown => write!(f, "SendShutdown"),
             Self::RecvAcceptChannel => write!(f, "RecvAcceptChannel"),
             Self::RecvFundingSigned => write!(f, "RecvFundingSigned"),
@@ -690,6 +699,7 @@ impl Operation {
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
             | Self::SendCommitmentSigned
+            | Self::SendRevokeAndAck
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction => None,
@@ -833,6 +843,11 @@ impl Operation {
             Self::SendCommitmentSigned => vec![
                 VariableType::ChannelId, // channel_id
             ],
+            Self::SendRevokeAndAck => vec![
+                VariableType::ChannelId,  // channel_id
+                VariableType::PrivateKey, // per_commitment_secret
+                VariableType::Point,      // next_per_commitment_point
+            ],
             Self::SendShutdown => vec![
                 VariableType::ChannelId, // channel_id
                 VariableType::Bytes,     // scriptpubkey
@@ -889,6 +904,7 @@ impl Operation {
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
             | Self::SendCommitmentSigned
+            | Self::SendRevokeAndAck
             | Self::SendShutdown
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -949,6 +965,7 @@ impl Operation {
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
             | Self::SendCommitmentSigned
+            | Self::SendRevokeAndAck
             | Self::SendShutdown
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
@@ -1007,14 +1024,16 @@ impl Operation {
             // contents change as transactions are created and broadcast.
             // `SendFundingCreated` builds its message from the recorded
             // negotiation and channel state. `SendCommitmentSigned` signs the
-            // commitment built from the channel state. The `Recv` operations read
-            // whatever the target sends us. `MineBlocks` also mines whatever
-            // the private mempool holds, `BroadcastTransaction` dedups against
-            // it, `LookupShortChannelId` reads chain state, and `CreateInvoice`
+            // commitment built from the channel state, and `SendRevokeAndAck`
+            // revokes from it. The `Recv` operations read whatever the target
+            // sends us. `MineBlocks` also mines whatever the private mempool
+            // holds, `BroadcastTransaction` dedups against it,
+            // `LookupShortChannelId` reads chain state, and `CreateInvoice`
             // reads whatever new invoice the target creates.
             Self::CreateFundingTransaction
             | Self::SendFundingCreated
             | Self::SendCommitmentSigned
+            | Self::SendRevokeAndAck
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -1076,6 +1095,7 @@ impl Operation {
             | Self::SendFundingCreated
             | Self::SendUpdateAddHtlc
             | Self::SendCommitmentSigned
+            | Self::SendRevokeAndAck
             | Self::SendShutdown
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned

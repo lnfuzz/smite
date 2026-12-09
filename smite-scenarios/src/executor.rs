@@ -549,6 +549,26 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
+                Operation::SendRevokeAndAck => {
+                    // If the target owes a `commitment_signed`, receive it first,
+                    // so our revocation follows it.
+                    let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                    let per_commitment_secret = resolve_private_key(&variables, instr.inputs[1]);
+                    let next_per_commitment_point = resolve_pubkey(&variables, instr.inputs[2]);
+                    self.drain_until_counterparty_commitment_signed(channel_id, start)?;
+                    let ra = build_revoke_and_ack(
+                        channel_id,
+                        per_commitment_secret,
+                        next_per_commitment_point,
+                        &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
+                        variables.len(),
+                    );
+                    let encoded = Message::RevokeAndAck(ra).encode();
+                    self.send(&encoded, start)?;
+                    None
+                }
+
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs);
                     let encoded = Message::Shutdown(sd).encode();
@@ -761,6 +781,33 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             } else {
                 self.recv_bolt::<RevokeAndAck>(RECV_COMMITMENT_TIMEOUT, start)?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Receives until the counterparty no longer owes us a `commitment_signed`
+    /// on `channel_id`. Its updates and `commitment_signed` are recorded by
+    /// [`Self::handle_implicit`].
+    ///
+    /// Returns immediately when nothing is owed, as judged by
+    /// [`is_commitment_signed_owed`], and for an untracked `channel_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::recv_bolt`], including a timeout if the
+    /// counterparty does not answer.
+    fn drain_until_counterparty_commitment_signed(
+        &mut self,
+        channel_id: ChannelId,
+        start: std::time::Instant,
+    ) -> Result<(), ExecuteError> {
+        while self
+            .channel_states
+            .get(&channel_id)
+            .is_some_and(is_commitment_signed_owed)
+        {
+            self.recv_bolt::<CommitmentSigned>(RECV_COMMITMENT_TIMEOUT, start)?;
         }
 
         Ok(())
@@ -1312,6 +1359,46 @@ fn build_commitment_signed(
     }
 }
 
+/// Builds a `RevokeAndAck` for `channel_id`.
+///
+/// `instruction` is the index of the `SendRevokeAndAck` instruction, recorded
+/// as the origin of the `next_per_commitment_point` we reveal.
+fn build_revoke_and_ack(
+    channel_id: ChannelId,
+    per_commitment_secret: [u8; 32],
+    next_per_commitment_point: PublicKey,
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    instruction: usize,
+) -> RevokeAndAck {
+    // Revoke the holder's commitment updates and record the holder's next
+    // per-commitment point. We only do so when the channel is tracked and a
+    // received `commitment_signed` awaits our revocation: a target may ignore
+    // a `revoke_and_ack` it is not owed, so recording one would make us reject
+    // a valid received commitment signature as invalid.
+    if let Some(state) = channel_states.get_mut(&channel_id)
+        && state.holder_commitment_state().commitment_number > 0
+        && state.holder_next_per_commitment_point.is_none()
+    {
+        state.holder_next_per_commitment_point = Some(next_per_commitment_point);
+        let holder_side = state.holder.side;
+        state.revoke_updates(holder_side);
+    }
+
+    // Record the sent `next_per_commitment_point` as ours, whether or not the
+    // channel state above is updated. We may send a pubkey many times, but
+    // only its first origin is recorded.
+    revealed_pubkeys
+        .entry(next_per_commitment_point)
+        .or_insert(KeyOrigin::Ours { instruction });
+
+    RevokeAndAck {
+        channel_id,
+        per_commitment_secret,
+        next_per_commitment_point,
+    }
+}
+
 /// Builds a `Shutdown` message from 2 input variables (wire order).
 fn build_shutdown(variables: &[Option<Variable>], inputs: &[usize]) -> Shutdown {
     let channel_id = resolve_channel_id(variables, inputs[0]);
@@ -1593,6 +1680,45 @@ fn missing_counterparty_per_commitment_point(state: &ChannelState) -> Option<u64
 
     (!is_point_known && state.config.needs_per_commitment_point(commitment))
         .then_some(commitment_number)
+}
+
+/// Returns `true` if the counterparty owes us a `commitment_signed` on the
+/// channel in `state`.
+///
+/// A `commitment_signed` is owed once we have revealed the holder's next
+/// per-commitment point, which the counterparty needs to sign the holder's
+/// commitment, and either the counterparty has updates to mirror onto the
+/// holder's commitment or an HTLC we offered is irrevocably committed for it to
+/// resolve.
+fn is_commitment_signed_owed(state: &ChannelState) -> bool {
+    if state.holder_next_per_commitment_point.is_none() {
+        return false;
+    }
+    let holder_updates = state.holder_commitment_updates();
+    let counterparty_updates = state.counterparty_commitment_updates();
+
+    // The counterparty must mirror updates onto the holder's commitment if any
+    // are already queued for it, or if updates we sent are still awaiting its
+    // `revoke_and_ack`, which will queue them.
+    if !holder_updates.pending_commit.is_empty()
+        || counterparty_updates
+            .pending_revoke
+            .iter()
+            .flatten()
+            .any(|update| update.sender() == state.holder.side)
+    {
+        return true;
+    }
+
+    // Otherwise, with no commitment left for us to revoke, an HTLC we offered
+    // on the holder's commitment is irrevocably committed, so the counterparty
+    // must resolve it by fulfilling or failing it.
+    holder_updates.pending_revoke.is_empty()
+        && state
+            .holder_commitment_state()
+            .htlcs
+            .iter()
+            .any(|htlc| htlc.offerer == state.holder.side)
 }
 
 /// Records a sent `open_channel`, keyed by `temporary_channel_id`, so the

@@ -9,7 +9,8 @@
 
 use super::harness::{
     PointSource, SampleOpenChannel, SampleUpdateAddHtlc, TEMPORARY_CHANNEL_ID, acceptor_funding_sk,
-    funded_open_channel, opener_funding_sk, sample_secret_key, second_funded_open_channel,
+    funded_open_channel, opener_funding_sk, sample_secret_key, sample_update_add_htlc,
+    second_funded_open_channel,
 };
 use crate::executor::*;
 use smite_ir::Instruction;
@@ -458,6 +459,76 @@ pub fn send_update_add_htlc_with(
             payment_secret,
         ],
     );
+}
+
+// -- Commitment dance --
+
+/// Sends `revoke_and_ack` on the `ChannelId` variable `channel_id`, revealing
+/// `per_commitment_secret` and the point of `next_per_commitment_secret`.
+/// Returns the `SendRevokeAndAck` instruction.
+pub fn send_revoke_and_ack(
+    b: &mut ProgramBuilder,
+    channel_id: usize,
+    per_commitment_secret: SecretKey,
+    next_per_commitment_secret: SecretKey,
+) -> usize {
+    let secret = b.append(
+        Operation::LoadPrivateKey(per_commitment_secret.secret_bytes()),
+        &[],
+    );
+    let next_secret = b.append(
+        Operation::LoadPrivateKey(next_per_commitment_secret.secret_bytes()),
+        &[],
+    );
+    let next_point = b.append(Operation::DerivePoint, &[next_secret]);
+    b.append(
+        Operation::SendRevokeAndAck,
+        &[channel_id, secret, next_point],
+    )
+}
+
+/// Funds [`funded_open_channel`], exchanges `channel_ready`, and adds
+/// [`sample_update_add_htlc`] to the target's commitment with a
+/// `commitment_signed`.
+pub fn sign_sample_htlc(b: &mut ProgramBuilder) -> FundedChannel {
+    let funded = fund_channel(b);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+    send_channel_ready(b, funded.channel_id);
+    send_update_add_htlc(b, funded.channel_id, &sample_update_add_htlc());
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    funded
+}
+
+/// Runs [`sign_sample_htlc`], then sends the `revoke_and_ack` revoking
+/// commitment 0, which reveals `sample_pubkey(12)` and irrevocably commits the
+/// HTLC once the target's `revoke_and_ack` and `commitment_signed` arrive.
+pub fn commit_sample_htlc(b: &mut ProgramBuilder) -> FundedChannel {
+    let funded = sign_sample_htlc(b);
+    send_revoke_and_ack(
+        b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+
+    funded
+}
+
+/// Runs [`commit_sample_htlc`], then sends the `revoke_and_ack` revoking
+/// commitment 1, which reveals `sample_pubkey(13)` and waits for the target to
+/// resolve the HTLC.
+pub fn resolve_sample_htlc(b: &mut ProgramBuilder) -> FundedChannel {
+    let funded = commit_sample_htlc(b);
+    send_revoke_and_ack(
+        b,
+        funded.channel_id,
+        sample_secret_key(11),
+        sample_secret_key(13),
+    );
+
+    funded
 }
 
 // -- Gossip --

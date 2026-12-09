@@ -110,7 +110,8 @@ impl CommitmentUpdate {
     ///
     /// An `update_fee` is always attributed to the opener, since BOLT 2
     /// restricts it to the opener.
-    fn sender(&self) -> Side {
+    #[must_use]
+    pub fn sender(&self) -> Side {
         match self {
             Self::AddHtlc(htlc) => htlc.offerer,
             Self::FulfillHtlc { offerer, .. } | Self::FailHtlc { offerer, .. } => offerer.other(),
