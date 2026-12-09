@@ -2919,6 +2919,21 @@ fn instr_reorder_returns_false_on_single_or_no_act() {
 }
 
 #[test]
+fn instr_reorder_returns_false_for_identical_acts() {
+    let mine = Instruction {
+        operation: Operation::MineBlocks(10),
+        inputs: vec![],
+    };
+    let mut program = Program {
+        instructions: vec![mine.clone(), mine],
+    };
+    let mut rng = SmallRng::seed_from_u64(0);
+    for _ in 0..10 {
+        assert!(!InstructionReorderMutator.mutate(&mut program, &mut rng));
+    }
+}
+
+#[test]
 fn instr_reorder_returns_false_if_act2_is_past_usage_boundary() {
     // Invalid program, but mutators shouldn't care about program validity.
     // Two of the three Act instructions are immediately consumed.
@@ -3223,6 +3238,51 @@ fn generator_insertion_preserves_well_formedness() {
     for &generator in AnyGenerator::ALL {
         let mutator = GeneratorInsertionMutator::new(generator);
         assert_mutator_preserves_well_formedness(&mutator, &original);
+    }
+}
+
+// -- Mutator contract --
+
+/// Applies mutator `pick` and asserts it returns `true` exactly when it changed
+/// `program`: stacked mutation re-picks on `false`, so a wrong `true` wastes an
+/// execution on an unchanged program.
+fn mutate_and_check_report(pick: usize, program: &mut Program, rng: &mut SmallRng) {
+    let before = program.clone();
+    let (name, changed) = match pick {
+        0 => ("op-param", OperationParamMutator.mutate(program, rng)),
+        1 => ("input-swap", InputSwapMutator.mutate(program, rng)),
+        2 => (
+            "instr-delete",
+            InstructionDeleteMutator.mutate(program, rng),
+        ),
+        3 => (
+            "instr-reorder",
+            InstructionReorderMutator.mutate(program, rng),
+        ),
+        _ => (
+            "gen-insert",
+            GeneratorInsertionMutator::new(AnyGenerator::choose(rng)).mutate(program, rng),
+        ),
+    };
+    assert_eq!(
+        changed,
+        *program != before,
+        "{name} misreported on:\n{before}"
+    );
+}
+
+#[test]
+fn mutators_return_true_iff_program_changed() {
+    let mut rng = SmallRng::seed_from_u64(0);
+    for _ in 0..200 {
+        let mut builder = ProgramBuilder::new();
+        AnyGenerator::choose(&mut rng).generate(&mut builder, &mut rng);
+        let mut program = builder.build();
+        // Keep mutating so later steps see the duplicates a real corpus grows.
+        for _ in 0..32 {
+            let pick = rng.random_range(0..5);
+            mutate_and_check_report(pick, &mut program, &mut rng);
+        }
     }
 }
 
