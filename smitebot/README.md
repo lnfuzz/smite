@@ -26,6 +26,11 @@ Campaign settings are stored in a TOML file. See [`sample-campaign.toml`](sample
 | `tmux_session` | no       | Custom tmux session name; defaults to the campaign ID. Must not contain `:`, `.`, or `#`. |
 | `afl_env`      | no       | Extra environment variables passed to AFL++ instances.                                    |
 | `afl_flags`    | no       | Extra CLI flags appended to `afl-fuzz`.                                                   |
+| `nyx_log`      | no       | Write each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log` (default `false`).  |
+
+Only runner 0 boots the VM and runs the scenario setup. The other runners start from its snapshot. With only `nyx_log` set, runner 0's `nyx.log` has the boot and Nyx agent init output, and the scenario's output if setup fails. The other runners' logs stay empty unless a scenario process dies without reporting to Nyx.
+
+To log the scenario too, export `SMITE_NYX_LOG=1` in the workload's `init.sh`. Runner 0 then logs setup and fuzzing, and the other runners log fuzzing.
 
 ## Commands
 

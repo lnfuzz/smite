@@ -40,6 +40,9 @@ pub struct CampaignConfig {
     pub afl_flags: Vec<String>,
     /// Custom tmux session name; defaults to the campaign ID when absent.
     pub tmux_session: Option<String>,
+    /// Writes each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log`.
+    #[serde(default)]
+    pub nyx_log: bool,
 }
 
 /// Lightning Network implementation to target.
@@ -447,6 +450,27 @@ sharedir = "/tmp/smite-nyx"
             "invalid tmux_session: contains '#': tmux 3.6b and earlier replace \
              this character with '_' in session names"
         );
+    }
+
+    #[test]
+    fn load_defaults_nyx_log_to_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), VALID_CONFIG);
+
+        let config = CampaignConfig::load(&path).unwrap();
+
+        assert!(!config.nyx_log);
+    }
+
+    #[test]
+    fn load_parses_nyx_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("{VALID_CONFIG}nyx_log = true\n");
+        let path = write_config(dir.path(), &content);
+
+        let config = CampaignConfig::load(&path).unwrap();
+
+        assert!(config.nyx_log);
     }
 
     #[test]
