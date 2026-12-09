@@ -314,6 +314,32 @@ fn execute_build_announcement_signatures() {
 }
 
 #[test]
+fn execute_build_query_short_channel_ids() {
+    let scid = ShortChannelId::new(538_532, 845, 1);
+
+    let mut b = ProgramBuilder::new();
+    let chain_hash = b.append(Operation::LoadChainHashFromContext, &[]);
+    let short_channel_id = b.append(Operation::LoadShortChannelId(scid.as_u64()), &[]);
+    let query = b.append(
+        Operation::BuildQueryShortChannelIds,
+        &[chain_hash, short_channel_id],
+    );
+    b.append(Operation::SendMessage, &[query]);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    assert_eq!(fx.sent_len(), 1);
+    let sent: QueryShortChannelIds = fx.sent(0);
+
+    let mut expected_ids = vec![0x00]; // encoding type 0 (uncompressed)
+    expected_ids.extend_from_slice(&scid.as_u64().to_be_bytes());
+    assert_eq!(sent.chain_hash, sample_context().chain_hash);
+    assert_eq!(sent.encoded_short_ids, expected_ids);
+    assert_eq!(sent.tlvs, QueryShortChannelIdsTlvs::default());
+}
+
+#[test]
 fn execute_build_open_channel_with_tlvs() {
     let mut oc = announced_open_channel();
     oc.message.tlvs = OpenChannelTlvs {

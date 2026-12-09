@@ -119,6 +119,7 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) -> bool {
         | Operation::BuildChannelAnnouncement
         | Operation::BuildChannelUpdate
         | Operation::BuildAnnouncementSignatures
+        | Operation::BuildQueryShortChannelIds
         | Operation::SendMessage
         | Operation::SendOpenChannel
         | Operation::SendFundingCreated

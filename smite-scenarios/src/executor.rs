@@ -11,7 +11,8 @@ use smite::bolt::{
     AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
     ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated, FundingSigned, Message,
     MessageType, NodeAnnouncement, OpenChannel, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong,
-    ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
+    QueryShortChannelIds, QueryShortChannelIdsTlvs, ShortChannelId, Shutdown, TemporaryChannelId,
+    UpdateAddHtlc, UpdateAddHtlcTlvs,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
@@ -461,6 +462,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 Operation::BuildAnnouncementSignatures => {
                     let ann_sigs = build_announcement_signatures(&variables, &instr.inputs);
                     let encoded = Message::AnnouncementSignatures(ann_sigs).encode();
+                    Some(Variable::Message(encoded))
+                }
+
+                Operation::BuildQueryShortChannelIds => {
+                    let query = build_query_short_channel_ids(&variables, &instr.inputs);
+                    let encoded = Message::QueryShortChannelIds(query).encode();
                     Some(Variable::Message(encoded))
                 }
 
@@ -1280,6 +1287,26 @@ fn build_announcement_signatures(
         short_channel_id,
         node_signature,
         bitcoin_signature,
+    }
+}
+
+/// Builds a `QueryShortChannelIds` for a single `short_channel_id` from 2 input
+/// variables.
+fn build_query_short_channel_ids(
+    variables: &[Option<Variable>],
+    inputs: &[usize],
+) -> QueryShortChannelIds {
+    let chain_hash = resolve_chain_hash(variables, inputs[0]);
+    let short_channel_id = resolve_short_channel_id(variables, inputs[1]);
+
+    // Encoding type 0 (uncompressed), then the id itself.
+    let mut encoded_short_ids = vec![0x00];
+    encoded_short_ids.extend_from_slice(&short_channel_id.as_u64().to_be_bytes());
+
+    QueryShortChannelIds {
+        chain_hash,
+        encoded_short_ids,
+        tlvs: QueryShortChannelIdsTlvs::default(),
     }
 }
 
