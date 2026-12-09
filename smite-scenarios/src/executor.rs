@@ -558,6 +558,26 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
+                Operation::SendRevokeAndAck => {
+                    // If the target owes a `commitment_signed`, receive it first,
+                    // so our revocation follows it.
+                    let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                    let per_commitment_secret = resolve_private_key(&variables, instr.inputs[1]);
+                    let next_per_commitment_point = resolve_pubkey(&variables, instr.inputs[2]);
+                    self.drain_until_counterparty_commitment_signed(channel_id, start)?;
+                    let ra = build_revoke_and_ack(
+                        channel_id,
+                        per_commitment_secret,
+                        next_per_commitment_point,
+                        &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
+                        variables.len(),
+                    );
+                    let encoded = Message::RevokeAndAck(ra).encode();
+                    self.send(&encoded, start)?;
+                    None
+                }
+
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs, &mut self.channel_states);
                     let encoded = Message::Shutdown(sd).encode();
@@ -776,6 +796,32 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             } else {
                 return Err(CommitmentError::PerCommitmentPointUnknown.into());
             }
+        }
+
+        Ok(())
+    }
+
+    /// Receives until the counterparty no longer owes us a `commitment_signed`
+    /// on `channel_id`. Its updates and `commitment_signed` are recorded by
+    /// [`Self::handle_implicit`].
+    ///
+    /// Returns immediately if `channel_id` is not tracked or no
+    /// `commitment_signed` is owed, as judged by
+    /// [`ChannelState::is_counterparty_commitment_signed_owed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::recv_bolt`], including a timeout if the
+    /// counterparty does not answer.
+    fn drain_until_counterparty_commitment_signed(
+        &mut self,
+        channel_id: ChannelId,
+        start: std::time::Instant,
+    ) -> Result<(), ExecuteError> {
+        while let Some(state) = self.channel_states.get(&channel_id)
+            && state.is_counterparty_commitment_signed_owed()
+        {
+            self.recv_bolt::<CommitmentSigned>(RECV_COMMITMENT_TIMEOUT, start)?;
         }
 
         Ok(())
@@ -1329,6 +1375,44 @@ fn build_commitment_signed(
         tlvs: CommitmentSignedTlvs {
             funding_txid: Some(state.config.funding_outpoint.txid),
         },
+    }
+}
+
+/// Builds a `RevokeAndAck` for `channel_id`.
+///
+/// `instruction` is the index of the `SendRevokeAndAck` instruction, recorded
+/// as the origin of the `next_per_commitment_point` we reveal.
+fn build_revoke_and_ack(
+    channel_id: ChannelId,
+    per_commitment_secret: [u8; 32],
+    next_per_commitment_point: PublicKey,
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    instruction: usize,
+) -> RevokeAndAck {
+    // Revoke the holder's commitment updates and record the holder's next
+    // per-commitment point. We only do so when the channel is tracked and a
+    // received `commitment_signed` awaits our revocation: a target may ignore
+    // a `revoke_and_ack` it is not owed, so recording one would make us reject
+    // a valid received commitment signature as invalid.
+    if let Some(state) = channel_states.get_mut(&channel_id)
+        && state.holder_commitment_state().commitment_number > 0
+        && state.holder_next_per_commitment_point.is_none()
+    {
+        state.record_holder_revoke_and_ack(next_per_commitment_point);
+    }
+
+    // Record the sent `next_per_commitment_point` as ours, whether or not the
+    // channel state above is updated. We may send a pubkey many times, but
+    // only its first origin is recorded.
+    revealed_pubkeys
+        .entry(next_per_commitment_point)
+        .or_insert(KeyOrigin::Ours { instruction });
+
+    RevokeAndAck {
+        channel_id,
+        per_commitment_secret,
+        next_per_commitment_point,
     }
 }
 

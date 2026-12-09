@@ -210,6 +210,47 @@ impl ChannelState {
         !is_point_known && self.config.needs_per_commitment_point(commitment)
     }
 
+    /// Returns `true` if the counterparty owes us a `commitment_signed`.
+    ///
+    /// A `commitment_signed` is owed once we have revealed the holder's next
+    /// per-commitment point, which the counterparty needs to sign the holder's
+    /// commitment, and either the counterparty has updates to mirror onto the
+    /// holder's commitment or an HTLC we offered is irrevocably committed for it
+    /// to resolve.
+    #[must_use]
+    pub fn is_counterparty_commitment_signed_owed(&self) -> bool {
+        if self.holder_next_per_commitment_point.is_none() {
+            return false;
+        }
+        let holder_updates = self.holder_commitment_updates();
+        let counterparty_updates = self.counterparty_commitment_updates();
+
+        // The counterparty must mirror updates onto the holder's commitment if
+        // any are already queued for it, or if updates we sent are still
+        // awaiting its `revoke_and_ack`, which will queue them, but only if a
+        // `revoke_and_ack` is owed.
+        if !holder_updates.pending_commit.is_empty()
+            || (self.counterparty_owes_revoke_and_ack
+                && counterparty_updates
+                    .pending_revoke
+                    .iter()
+                    .flatten()
+                    .any(|update| update.sender() == self.holder.side))
+        {
+            return true;
+        }
+
+        // Otherwise, with no commitment left for us to revoke, an HTLC we
+        // offered on the holder's commitment is irrevocably committed, so the
+        // counterparty must resolve it by fulfilling or failing it.
+        holder_updates.pending_revoke.is_empty()
+            && self
+                .holder_commitment_state()
+                .htlcs
+                .iter()
+                .any(|htlc| htlc.offerer == self.holder.side)
+    }
+
     /// Returns the counterparty's revealed point for `commitment_number`.
     #[must_use]
     pub fn counterparty_per_commitment_point(&self, commitment_number: u64) -> Option<PublicKey> {
@@ -360,6 +401,13 @@ impl ChannelState {
             .insert(commitment_number, next_point);
         self.revoke_updates(self.holder.counterparty_side());
         commitment_number
+    }
+
+    /// Records the holder's `revoke_and_ack`, revealing `next_point` as the
+    /// point the counterparty signs the holder's next commitment with.
+    pub fn record_holder_revoke_and_ack(&mut self, next_point: PublicKey) {
+        self.holder_next_per_commitment_point = Some(next_point);
+        self.revoke_updates(self.holder.side);
     }
 
     /// Forwards the oldest batch of updates applied to `side`'s commitment, if
