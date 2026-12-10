@@ -42,7 +42,7 @@ impl<T: Target> Scenario for InitScenario<T> {
         let (mut warmup_conn, target_init) = handshake_with_target(&target, TIMEOUT)?;
         let echo = Message::Init(Init::echo(&target_init)).encode();
         warmup_conn.send_message(&echo)?;
-        ping_pong(&mut warmup_conn)?;
+        ping_pong(&mut warmup_conn, None)?;
         drop(warmup_conn);
 
         // Establish the fuzz connection, complete the handshake, and receive
@@ -68,7 +68,7 @@ impl<T: Target> Scenario for InitScenario<T> {
             .expect("fuzz init send successful");
 
         // Synchronize to ensure the target has processed the fuzz data.
-        if let Err(e) = ping_pong(&mut self.conn) {
+        if let Err(e) = ping_pong(&mut self.conn, Some(start)) {
             log::debug!("[{:?}] ping_pong: {e}", start.elapsed());
             if e.is_timeout() {
                 return ScenarioResult::Fail(Violation::Hung.to_string());

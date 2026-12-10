@@ -27,6 +27,7 @@ use smite::oracles::{
 use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
 
+use super::message_log::{describe, describe_encoded};
 use super::targets::TargetRpc;
 use smite_ir::operation::{AcceptChannelField, InvoiceField};
 use smite_ir::{Operation, Program, Variable, VariableType};
@@ -467,18 +468,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 // -- Act operations --
                 Operation::SendMessage => {
                     let bytes = resolve_message(&variables, instr.inputs[0]);
-                    let ty = u16::from_be_bytes(
-                        *bytes
-                            .first_chunk::<2>()
-                            .expect("encoded message has a 2-byte type prefix"),
-                    );
-                    log::debug!(
-                        "[{:?}] SendMessage: {}, {} bytes",
-                        start.elapsed(),
-                        MessageType::from_u16(ty),
-                        bytes.len(),
-                    );
-                    self.conn.send_message(bytes)?;
+                    self.send(bytes, start)?;
                     None
                 }
 
@@ -491,12 +481,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         variables.len(),
                     );
                     let encoded = Message::OpenChannel(oc.clone()).encode();
-                    log::debug!(
-                        "[{:?}] SendOpenChannel: {} bytes",
-                        start.elapsed(),
-                        encoded.len(),
-                    );
-                    self.conn.send_message(&encoded)?;
+                    self.send(&encoded, start)?;
                     Some(Variable::SentOpenChannel)
                 }
 
@@ -509,12 +494,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &self.mined_txids,
                     );
                     let encoded = Message::FundingCreated(fc).encode();
-                    log::debug!(
-                        "[{:?}] SendFundingCreated: {} bytes",
-                        start.elapsed(),
-                        encoded.len(),
-                    );
-                    self.conn.send_message(&encoded)?;
+                    self.send(&encoded, start)?;
                     Some(Variable::SentFundingCreated)
                 }
 
@@ -528,12 +508,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         variables.len(),
                     );
                     let encoded = Message::ChannelReady(cr).encode();
-                    log::debug!(
-                        "[{:?}] SendChannelReady: {} bytes",
-                        start.elapsed(),
-                        encoded.len(),
-                    );
-                    self.conn.send_message(&encoded)?;
+                    self.send(&encoded, start)?;
                     None
                 }
 
@@ -541,24 +516,14 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     let add =
                         build_update_add_htlc(&variables, &instr.inputs, &mut self.channel_states);
                     let encoded = Message::UpdateAddHtlc(add).encode();
-                    log::debug!(
-                        "[{:?}] SendUpdateAddHtlc: {} bytes",
-                        start.elapsed(),
-                        encoded.len(),
-                    );
-                    self.conn.send_message(&encoded)?;
+                    self.send(&encoded, start)?;
                     None
                 }
 
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs);
                     let encoded = Message::Shutdown(sd).encode();
-                    log::debug!(
-                        "[{:?}] SendShutdown: {} bytes",
-                        start.elapsed(),
-                        encoded.len()
-                    );
-                    self.conn.send_message(&encoded)?;
+                    self.send(&encoded, start)?;
                     Some(Variable::SentShutdown)
                 }
 
@@ -569,8 +534,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         instr.operation.input_types()[0],
                     );
                     log::debug!("[{:?}] RecvAcceptChannel: waiting", start.elapsed());
-                    let ac: AcceptChannel = self.recv_bolt(RECV_IDLE_TIMEOUT)?;
-                    log::debug!("[{:?}] RecvAcceptChannel: received", start.elapsed());
+                    let ac: AcceptChannel = self.recv_bolt(RECV_IDLE_TIMEOUT, start)?;
                     AcceptChannelOracle.evaluate(&AcceptChannelContext {
                         accept_channel: &ac,
                         negotiation: self.negotiations.get(&ac.temporary_channel_id),
@@ -592,8 +556,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         instr.operation.input_types()[0],
                     );
                     log::debug!("[{:?}] RecvFundingSigned: waiting", start.elapsed());
-                    let fs: FundingSigned = self.recv_bolt(RECV_IDLE_TIMEOUT)?;
-                    log::debug!("[{:?}] RecvFundingSigned: received", start.elapsed());
+                    let fs: FundingSigned = self.recv_bolt(RECV_IDLE_TIMEOUT, start)?;
                     FundingSignedOracle.evaluate(&FundingSignedContext {
                         funding_signed: &fs,
                         channel: self.channel_states.get(&fs.channel_id),
@@ -607,8 +570,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         log::debug!("[{:?}] RecvChannelReady: waiting", start.elapsed());
                         // `channel_ready` is handled implicitly inside
                         // `recv_bolt`, so no further handling is needed here.
-                        self.recv_bolt::<ChannelReady>(RECV_CHANNEL_READY_TIMEOUT)?;
-                        log::debug!("[{:?}] RecvChannelReady: received", start.elapsed());
+                        self.recv_bolt::<ChannelReady>(RECV_CHANNEL_READY_TIMEOUT, start)?;
                     }
                     None
                 }
@@ -686,6 +648,17 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
         Ok(())
     }
 
+    /// Logs an encoded message as `sending`, then sends it to the target.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from sending the message.
+    fn send(&mut self, msg: &[u8], start: std::time::Instant) -> Result<(), ExecuteError> {
+        log::debug!("[{:?}] sending {}", start.elapsed(), describe_encoded(msg));
+        self.conn.send_message(msg)?;
+        Ok(())
+    }
+
     /// Receives and decodes the next message, requiring it to be an `M`.
     ///
     /// Implicitly handled messages are recorded by [`Self::handle_implicit`].
@@ -696,9 +669,13 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     /// Returns [`ExecuteError::UnexpectedMessage`] if the received message is
     /// neither an `M` nor implicitly handled, or any error from
     /// [`recv_non_ping`] or [`Self::handle_implicit`].
-    fn recv_bolt<M: FromMessage>(&mut self, timeout: Duration) -> Result<M, ExecuteError> {
+    fn recv_bolt<M: FromMessage>(
+        &mut self,
+        timeout: Duration,
+        start: std::time::Instant,
+    ) -> Result<M, ExecuteError> {
         loop {
-            let msg = recv_non_ping(&mut self.conn, timeout)?;
+            let msg = recv_non_ping(&mut self.conn, timeout, start)?;
             let was_implicitly_handled = self.handle_implicit(&msg)?;
             let got = msg.msg_type();
             if let Some(m) = M::from_message(msg) {
@@ -729,7 +706,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     fn handle_implicit(&mut self, msg: &Message) -> Result<bool, ExecuteError> {
         match msg {
             Message::ChannelReady(cr) => {
-                log::debug!("received channel_ready on {}", cr.channel_id);
                 let channel = self.channel_states.get(&cr.channel_id);
                 // TODO: Both lookups below call `getrawtransaction`. Returning
                 // confirmations alongside the block position would save one RPC.
@@ -1348,8 +1324,9 @@ fn build_channel_update(variables: &[Option<Variable>], inputs: &[usize]) -> Cha
     cu
 }
 
-/// Receives the next message of interest, auto-responding to pings and silently
-/// skipping unknown odd-type messages.
+/// Receives the next message of interest, auto-responding to pings and skipping
+/// unknown odd-type and gossip messages. Every message but a ping is logged as
+/// `received`, timed from `start`.
 ///
 /// The read is bounded by `timeout`.
 ///
@@ -1358,53 +1335,39 @@ fn build_channel_update(variables: &[Option<Variable>], inputs: &[usize]) -> Cha
 /// Returns [`ExecuteError::PeerError`] on a received `error`, or any error from
 /// receiving or decoding the message.
 #[allow(clippy::similar_names)] // ping and pong are canonical names
-fn recv_non_ping(conn: &mut impl Connection, timeout: Duration) -> Result<Message, ExecuteError> {
+fn recv_non_ping(
+    conn: &mut impl Connection,
+    timeout: Duration,
+    start: std::time::Instant,
+) -> Result<Message, ExecuteError> {
     let previous = conn.read_timeout()?;
     conn.set_read_timeout(Some(timeout))?;
 
     let result: Result<Message, ExecuteError> = (|| loop {
         let msg_bytes = conn.recv_message()?;
         let msg = Message::decode(&msg_bytes)?;
+        if let Message::Ping(ping) = &msg {
+            let pong = Message::Pong(Pong::respond_to(ping)).encode();
+            conn.send_message(&pong)?;
+            continue;
+        }
+        log::debug!("[{:?}] received {}", start.elapsed(), describe(&msg));
         match msg {
-            Message::Ping(ping) => {
-                let pong = Message::Pong(Pong::respond_to(&ping)).encode();
-                conn.send_message(&pong)?;
-            }
-            Message::Unknown { .. } => {
-                log::debug!("skipping message {msg}");
-            }
+            // Skip unknown odd-type messages.
+            //
             // TODO: Gossip messages are not currently consumed by any scenario,
             // so skip them for now. Revisit this once we want to extract their
             // fields.
-            Message::ChannelAnnouncement(_)
+            Message::Unknown { .. }
+            | Message::ChannelAnnouncement(_)
             | Message::NodeAnnouncement(_)
             | Message::ChannelUpdate(_)
             | Message::AnnouncementSignatures(_)
             | Message::QueryShortChannelIds(_)
             | Message::ReplyShortChannelIdsEnd(_)
-            | Message::GossipTimestampFilter(_) => {
-                log::debug!("skipping gossip message {msg}");
-            }
+            | Message::GossipTimestampFilter(_) => {}
             // Surface the received error message.
             Message::Error(e) => return Err(ExecuteError::PeerError(e)),
-            // Log the human-readable data before handing the message to the
-            // caller, which typically only inspects the message type.
-            Message::Warning(ref w) => {
-                log::debug!(
-                    "received warning on {}: {}",
-                    w.channel_id,
-                    String::from_utf8_lossy(&w.data)
-                );
-                return Ok(msg);
-            }
-            Message::TxAbort(ref a) => {
-                log::debug!(
-                    "received tx_abort on {}: {}",
-                    a.channel_id,
-                    String::from_utf8_lossy(&a.data)
-                );
-                return Ok(msg);
-            }
             other => return Ok(other),
         }
     })();

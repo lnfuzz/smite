@@ -92,11 +92,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
             Err(ExecuteError::PeerError(e)) => {
                 // Normal protocol behavior: the target rejected our input.
                 parked = is_known_parked_error(&e);
-                log::debug!(
-                    "[{:?}] peer error (parked: {parked}): {}",
-                    start.elapsed(),
-                    e.message().unwrap_or("<non-utf8>"),
-                );
+                log::debug!("[{:?}] peer error (parked: {parked})", start.elapsed());
             }
             Err(ExecuteError::Decode(e)) => {
                 // Either our decoder is incomplete or the target sent something
@@ -132,7 +128,7 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
                 start.elapsed()
             );
         } else {
-            match ping_pong_checked(self.executor.conn_mut()) {
+            match ping_pong_checked(self.executor.conn_mut(), start) {
                 Ok(PingOutcome::Pong) => {
                     log::debug!("[{:?}] Target responded with pong", start.elapsed());
                 }
