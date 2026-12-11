@@ -11,7 +11,7 @@ use smite::bolt::{
     AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
     ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated, FundingSigned, Message,
     MessageType, NodeAnnouncement, OpenChannel, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong,
-    ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
+    ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFee,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
@@ -516,6 +516,13 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     let add =
                         build_update_add_htlc(&variables, &instr.inputs, &mut self.channel_states);
                     let encoded = Message::UpdateAddHtlc(add).encode();
+                    self.send(&encoded, start)?;
+                    None
+                }
+
+                Operation::SendUpdateFee => {
+                    let fee = build_update_fee(&variables, &instr.inputs, &mut self.channel_states);
+                    let encoded = Message::UpdateFee(fee).encode();
                     self.send(&encoded, start)?;
                     None
                 }
@@ -1133,6 +1140,31 @@ fn build_update_add_htlc(
         cltv_expiry,
         onion_routing_packet,
         tlvs: UpdateAddHtlcTlvs::default(),
+    }
+}
+
+/// Builds an `UpdateFee` from 2 input variables (wire order).
+///
+/// If the channel identified by `channel_id` is tracked, the new feerate is
+/// queued for the counterparty's next commitment, otherwise the message is
+/// built without updating any state.
+fn build_update_fee(
+    variables: &[Option<Variable>],
+    inputs: &[usize],
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+) -> UpdateFee {
+    let channel_id = resolve_channel_id(variables, inputs[0]);
+    let feerate_per_kw = resolve_feerate(variables, inputs[1]);
+
+    // Queue the feerate on the channel state if the channel is tracked.
+    // Otherwise, the `update_fee` is still sent without updating any state.
+    if let Some(state) = channel_states.get_mut(&channel_id) {
+        state.queue_update(CommitmentUpdate::UpdateFee { feerate_per_kw });
+    }
+
+    UpdateFee {
+        channel_id,
+        feerate_per_kw,
     }
 }
 

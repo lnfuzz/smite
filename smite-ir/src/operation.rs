@@ -243,6 +243,12 @@ pub enum Operation {
     ///   6: `node_id` (`Point`) -- the onion's final hop
     ///   7: `payment_secret` (`PaymentField`) -- the onion's payment secret
     SendUpdateAddHtlc,
+    /// Build and send an `update_fee` message (BOLT 2, type 134).
+    ///
+    /// Inputs (2):
+    ///   0: `channel_id`     (`ChannelId`)
+    ///   1: `feerate_per_kw` (`FeeratePerKw`)
+    SendUpdateFee,
     /// Build and send a `shutdown` message (BOLT 2, type 38).
     /// Produces a `SentShutdown` variable.
     ///
@@ -630,6 +636,7 @@ impl fmt::Display for Operation {
                 write!(f, "SendChannelReady{{include_alias={include_alias}}}")
             }
             Self::SendUpdateAddHtlc => write!(f, "SendUpdateAddHtlc"),
+            Self::SendUpdateFee => write!(f, "SendUpdateFee"),
             Self::SendShutdown => write!(f, "SendShutdown"),
             Self::RecvAcceptChannel => write!(f, "RecvAcceptChannel"),
             Self::RecvFundingSigned => write!(f, "RecvFundingSigned"),
@@ -682,6 +689,7 @@ impl Operation {
             Self::SendMessage
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendUpdateFee
             | Self::RecvChannelReady
             | Self::MineBlocks(_)
             | Self::BroadcastTransaction => None,
@@ -822,6 +830,10 @@ impl Operation {
                 VariableType::Point,        // node_id
                 VariableType::PaymentField, // payment_secret
             ],
+            Self::SendUpdateFee => vec![
+                VariableType::ChannelId,    // channel_id
+                VariableType::FeeratePerKw, // feerate_per_kw
+            ],
             Self::SendShutdown => vec![
                 VariableType::ChannelId, // channel_id
                 VariableType::Bytes,     // scriptpubkey
@@ -877,6 +889,7 @@ impl Operation {
             | Self::SendFundingCreated
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendUpdateFee
             | Self::SendShutdown
             | Self::RecvFundingSigned
             | Self::RecvChannelReady
@@ -936,6 +949,7 @@ impl Operation {
             | Self::SendFundingCreated
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendUpdateFee
             | Self::SendShutdown
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned
@@ -989,6 +1003,7 @@ impl Operation {
             | Self::SendOpenChannel
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
+            | Self::SendUpdateFee
             | Self::SendShutdown => true,
             // `CreateFundingTransaction` selects coins from the wallet, whose
             // contents change as transactions are created and broadcast.
@@ -1060,6 +1075,7 @@ impl Operation {
             | Self::SendOpenChannel
             | Self::SendFundingCreated
             | Self::SendUpdateAddHtlc
+            | Self::SendUpdateFee
             | Self::SendShutdown
             | Self::RecvAcceptChannel
             | Self::RecvFundingSigned

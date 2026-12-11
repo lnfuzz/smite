@@ -423,6 +423,18 @@ pub fn send_update_add_htlc_with(
     );
 }
 
+// -- update_fee --
+
+/// The commitment feerate the `update_fee` programs send.
+pub const UPDATE_FEE_FEERATE_PER_KW: u32 = 5_000;
+
+/// Sends `update_fee` on the `ChannelId` variable `channel_id` at
+/// [`UPDATE_FEE_FEERATE_PER_KW`].
+pub fn send_update_fee(b: &mut ProgramBuilder, channel_id: usize) {
+    let feerate_per_kw = b.append(Operation::LoadFeeratePerKw(UPDATE_FEE_FEERATE_PER_KW), &[]);
+    b.append(Operation::SendUpdateFee, &[channel_id, feerate_per_kw]);
+}
+
 // -- Gossip --
 
 /// Emits a `channel_announcement` carrying the `ShortChannelId` variable
