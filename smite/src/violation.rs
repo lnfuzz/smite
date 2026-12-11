@@ -69,4 +69,37 @@ pub enum Violation {
     /// as judged by [`crate::invoice::Invoice::decode`].
     #[error("invalid invoice {0}: {1}")]
     InvalidInvoice(String, InvoiceError),
+
+    /// The target's `update_fulfill_htlc` broke a BOLT 2 requirement. The
+    /// reason names the breached requirement, one of:
+    /// - it names a `channel_id` we have no channel tracked for.
+    #[error("invalid update_fulfill_htlc for channel_id {0}: {1}")]
+    InvalidUpdateFulfillHtlc(ChannelId, String),
+
+    /// The target's `update_fail_htlc` broke a BOLT 2 requirement. The reason
+    /// names the breached requirement, one of:
+    /// - it names a `channel_id` we have no channel tracked for.
+    #[error("invalid update_fail_htlc for channel_id {0}: {1}")]
+    InvalidUpdateFailHtlc(ChannelId, String),
+
+    /// The target's `update_fail_malformed_htlc` broke a BOLT 2 requirement.
+    /// The reason names the breached requirement, one of:
+    /// - it names a `channel_id` we have no channel tracked for.
+    #[error("invalid update_fail_malformed_htlc for channel_id {0}: {1}")]
+    InvalidUpdateFailMalformedHtlc(ChannelId, String),
+
+    /// The target's `commitment_signed` broke a BOLT 2 requirement. The reason
+    /// names the breached requirement, one of:
+    /// - it names a `channel_id` we have no channel tracked for,
+    /// - it arrives before we revealed the per-commitment point it signs,
+    /// - it commits an update that cannot be applied to our commitment, or
+    /// - its signatures are not valid for our commitment.
+    #[error("invalid commitment_signed for channel_id {0}: {1}")]
+    InvalidCommitmentSigned(ChannelId, String),
+
+    /// The target's `revoke_and_ack` broke a BOLT 2 requirement. The reason
+    /// names the breached requirement, one of:
+    /// - it names a `channel_id` we have no channel tracked for.
+    #[error("invalid revoke_and_ack for channel_id {0}: {1}")]
+    InvalidRevokeAndAck(ChannelId, String),
 }
