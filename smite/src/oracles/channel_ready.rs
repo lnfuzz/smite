@@ -135,7 +135,7 @@ impl Oracle<ChannelReadyContext<'_>> for ChannelReadyOracle {
 
         // Check that a resent `channel_ready` repeats the first one's
         // `second_per_commitment_point`.
-        if let Some(first) = channel.received_channel_ready_point
+        if let Some(&first) = channel.counterparty_per_commitment_points.get(&1)
             && first != context.channel_ready.second_per_commitment_point
         {
             return Err(Violation::InvalidChannelReady(
@@ -479,7 +479,10 @@ mod tests {
     #[test]
     fn channel_ready_resend_different_per_commitment_point_fails() {
         let mut inputs = OracleInputs::default();
-        inputs.channel_mut().received_channel_ready_point = Some(pubkey(3));
+        inputs
+            .channel_mut()
+            .counterparty_per_commitment_points
+            .insert(1, pubkey(3));
 
         assert_fail(
             &inputs,
@@ -494,8 +497,11 @@ mod tests {
     #[test]
     fn channel_ready_resend_repeats_per_commitment_point_passes() {
         let mut inputs = OracleInputs::default();
-        inputs.channel_mut().received_channel_ready_point =
-            Some(inputs.channel_ready.second_per_commitment_point);
+        let point = inputs.channel_ready.second_per_commitment_point;
+        inputs
+            .channel_mut()
+            .counterparty_per_commitment_points
+            .insert(1, point);
 
         assert_pass(&inputs);
     }
