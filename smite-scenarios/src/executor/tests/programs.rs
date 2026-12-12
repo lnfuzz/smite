@@ -334,33 +334,35 @@ pub fn fund_channel_program() -> Program {
     b.build()
 }
 
-/// A program that funds a channel, mines `confirmations` blocks, and receives
-/// the target's `channel_ready`.
-pub fn recv_channel_ready_program(confirmations: u8) -> Program {
-    let mut b = ProgramBuilder::new();
-    fund_channel(&mut b);
+/// Funds a channel, mines `confirmations` blocks, and receives the target's
+/// `channel_ready`.
+pub fn establish_channel(b: &mut ProgramBuilder, confirmations: u8) -> FundedChannel {
+    let funded = fund_channel(b);
     b.append(Operation::MineBlocks(confirmations), &[]);
     b.append(Operation::RecvChannelReady, &[]);
+
+    funded
+}
+
+/// A program that runs [`establish_channel`].
+pub fn recv_channel_ready_program(confirmations: u8) -> Program {
+    let mut b = ProgramBuilder::new();
+    establish_channel(&mut b, confirmations);
 
     b.build()
 }
 
-/// A program that negotiates [`funded_open_channel`] and
-/// [`second_funded_open_channel`], funds both, mines to their `minimum_depth`,
-/// and receives a `channel_ready` for each.
-pub fn recv_two_channel_ready_program() -> Program {
+/// Negotiates [`funded_open_channel`] and [`second_funded_open_channel`], funds
+/// both, mines to their `minimum_depth`, and receives a `channel_ready` for each.
+/// Returns both channels, in that order.
+pub fn establish_two_channels(b: &mut ProgramBuilder) -> (FundedChannel, FundedChannel) {
     let second = second_funded_open_channel();
 
-    let mut b = ProgramBuilder::new();
-    negotiate_channel(&mut b, &funded_open_channel());
-    negotiate_channel(&mut b, &second);
-    let first_funding_created = send_funding_created(&mut b);
-    b.append(Operation::RecvFundingSigned, &[first_funding_created.sent]);
-    let tx = create_funding_tx_with(
-        &mut b,
-        second.message.funding_satoshis,
-        FUNDING_FEERATE_PER_KW,
-    );
+    let first_negotiated = negotiate_channel(b, &funded_open_channel());
+    let second_negotiated = negotiate_channel(b, &second);
+    let first_funding_created = send_funding_created(b);
+    let first_channel_id = b.append(Operation::RecvFundingSigned, &[first_funding_created.sent]);
+    let tx = create_funding_tx_with(b, second.message.funding_satoshis, FUNDING_FEERATE_PER_KW);
     b.append(Operation::BroadcastTransaction, &[tx.tx]);
     let temporary_channel_id = b.append(
         Operation::LoadChannelId(second.message.temporary_channel_id.0),
@@ -375,10 +377,33 @@ pub fn recv_two_channel_ready_program() -> Program {
             temporary_channel_id,
         ],
     );
-    b.append(Operation::RecvFundingSigned, &[second_funding_created]);
+    let second_channel_id = b.append(Operation::RecvFundingSigned, &[second_funding_created]);
     b.append(Operation::MineBlocks(6), &[]);
     b.append(Operation::RecvChannelReady, &[]);
     b.append(Operation::RecvChannelReady, &[]);
+
+    (
+        FundedChannel {
+            negotiated: first_negotiated,
+            funding_created: first_funding_created,
+            channel_id: first_channel_id,
+        },
+        FundedChannel {
+            negotiated: second_negotiated,
+            funding_created: SentFundingCreated {
+                tx,
+                temporary_channel_id,
+                sent: second_funding_created,
+            },
+            channel_id: second_channel_id,
+        },
+    )
+}
+
+/// A program that runs [`establish_two_channels`].
+pub fn recv_two_channel_ready_program() -> Program {
+    let mut b = ProgramBuilder::new();
+    establish_two_channels(&mut b);
 
     b.build()
 }
