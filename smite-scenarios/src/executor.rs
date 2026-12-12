@@ -524,7 +524,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     let sd = build_shutdown(&variables, &instr.inputs);
                     let encoded = Message::Shutdown(sd).encode();
                     self.send(&encoded, start)?;
-                    Some(Variable::SentShutdown)
+                    None
                 }
 
                 Operation::RecvAcceptChannel => {
