@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -59,6 +60,47 @@ static void open_console(void) {
   }
 }
 
+// Bedrock delivers timer interrupts and stops at deadlines precisely only once
+// the guest registers a PEBS scratch page; without one they wait for the next
+// deterministic exit, which a thread spinning in userspace never makes. PID 1
+// outlives the guest, so its page stays pinned (bedrock's guest/pebs-register.c).
+static void register_pebs_page(void) {
+  void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (page == MAP_FAILED) {
+    die("mmap PEBS page");
+  }
+  memset(page, 0, 4096);
+  if (mlock(page, 4096) != 0) {
+    die("mlock PEBS page");
+  }
+  vmcall_u64 ret = vmcall_register_pebs_page(page);
+  if (ret == VMCALL_OK) {
+    return;
+  }
+  const char *reason = "not running under bedrock?";
+  switch (ret) {
+  case VMCALL_PEBS_ERR_UNSUPPORTED:
+    reason = "host supports neither EPT-friendly PEBS nor PDIR";
+    break;
+  case VMCALL_PEBS_ERR_UNALIGNED:
+    reason = "page not 4 KiB aligned";
+    break;
+  case VMCALL_PEBS_ERR_WALK_FAILED:
+    reason = "guest page-table walk failed";
+    break;
+  case VMCALL_PEBS_ERR_NO_EPT:
+    reason = "page not mapped in EPT";
+    break;
+  case VMCALL_PEBS_ERR_ALREADY:
+    reason = "a PEBS page is already registered";
+    break;
+  }
+  fprintf(stderr, "bedrock-init: PEBS page registration failed: %s\n", reason);
+  vmcall_shutdown();
+  _exit(1);
+}
+
 static void loopback_up(void) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
@@ -80,6 +122,7 @@ static void loopback_up(void) {
 int main(void) {
   mount_fs("devtmpfs", "/dev", "devtmpfs");
   open_console();
+  register_pebs_page();
   mount_fs("proc", "/proc", "proc");
   mount_fs("sysfs", "/sys", "sysfs");
   mount_fs("tmpfs", "/dev/shm", "tmpfs");
