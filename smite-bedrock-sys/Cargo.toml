@@ -1,0 +1,13 @@
+[package]
+name = "smite-bedrock-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "bedrock_agent"
+description = "Low-level FFI bindings to the bedrock agent for smite"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+cc = "1.0"

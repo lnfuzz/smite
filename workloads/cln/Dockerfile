@@ -135,6 +135,7 @@ COPY smite/ smite/
 COPY smite-ir/ smite-ir/
 COPY smite-ir-mutator/ smite-ir-mutator/
 COPY smite-nyx-sys/ smite-nyx-sys/
+COPY smite-bedrock-sys/ smite-bedrock-sys/
 COPY smitebot/ smitebot/
 COPY smite-scenarios/ smite-scenarios/
 RUN set -eu; for f in smite-scenarios/src/bin/cln_*.rs; do \

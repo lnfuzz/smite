@@ -671,6 +671,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smite-bedrock-sys"
+version = "0.0.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "smite-ir"
 version = "0.0.0"
 dependencies = [
