@@ -11,10 +11,11 @@
 #   ./scripts/setup-bedrock.sh /tmp/smite-ldk-bedrock smite-ldk-ir ~/bedrock/result/vmlinux
 #
 # Writes <sharedir>/initramfs.cpio.gz, the image's whole filesystem, and
-# <sharedir>/bedrock.json, the guest config smite-bedrock and its libnyx.so
-# read. The guest boots the image's /bedrock-init (smite-bedrock-sys/guest/
-# init.c), which runs /init.sh, so the image must be built from this tree's
-# workloads/<target>/Dockerfile. vmlinux is bedrock's patched guest kernel.
+# <sharedir>/bedrock.json, the guest config that smite-bedrock-libnyx and
+# `smitebot bench-exec` read. The guest boots the image's /bedrock-init
+# (smite-bedrock-sys/guest/init.c), which runs /init.sh, so the image must be
+# built from this tree's workloads/<target>/Dockerfile. vmlinux is bedrock's
+# patched guest kernel.
 
 set -euo pipefail
 

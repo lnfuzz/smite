@@ -15,6 +15,7 @@ postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simple_logger.workspace = true
+smite-bedrock = { path = "../smite-bedrock" }
 smite-ir = { path = "../smite-ir" }
 thiserror.workspace = true
 toml = "1"

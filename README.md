@@ -84,29 +84,20 @@ AFL++ manages the fuzzing loop and coverage feedback. This is the mode `smitebot
 
 Runs scenarios under [bedrock](https://github.com/oss-garage/bedrock), a deterministic hypervisor that forks a copy-on-write VM from the snapshot for every input, so a run always behaves the same.
 It needs a bare-metal Intel host with `bedrock.ko` loaded and bedrock's patched guest `vmlinux`.
+Add a `[bedrock]` table to the campaign config and drive it with `smitebot` as for Nyx:
 
-```bash
-smitebot build --target ldk --scenario ir
-./scripts/setup-bedrock.sh /tmp/smite-ldk-bedrock smite-ldk-ir <bedrock>/result-guest-kernel/vmlinux
-cargo build --release -p smite-bedrock -p smite-bedrock-libnyx -p smite-ir-mutator
+```toml
+[bedrock]
+vmlinux = "<bedrock>/result-guest-kernel/vmlinux"
 ```
 
-`smite-bedrock` replays inputs, checks that repeated runs agree, and reports execs/s:
-
 ```bash
-./target/release/smite-bedrock --repeat 3 /tmp/smite-ldk-bedrock /tmp/smite-out/0/queue
+smitebot doctor campaign.toml
+smitebot bench-exec campaign.toml -n 1000
+smitebot start campaign.toml
 ```
 
-`smite-bedrock-libnyx` builds a `libnyx.so` that runs the sharedir under bedrock, so AFL++'s Nyx mode fuzzes it unchanged once `AFL_PATH` points at it:
-
-```bash
-AFL_PATH=$PWD/target/release \
-AFL_CUSTOM_MUTATOR_LIBRARY=$PWD/target/release/libsmite_ir_mutator.so \
-AFL_CUSTOM_MUTATOR_ONLY=1 AFL_FRAMESHIFT_DISABLE=1 \
-    afl-fuzz -X -t 2000 -i <seeds> -o /tmp/smite-out -- /tmp/smite-ldk-bedrock
-```
-
-`-t` is guest virtual time. For a full campaign, add a `[bedrock]` table to the config and run `smitebot start` as for Nyx; see [smitebot/README.md](smitebot/README.md#bedrock).
+The runners are AFL++ in Nyx mode, loading `smite-bedrock-libnyx`'s `libnyx.so` through `AFL_PATH`; see [smitebot/README.md](smitebot/README.md#bedrock).
 
 ### Local Mode
 

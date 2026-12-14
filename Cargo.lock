@@ -766,7 +766,6 @@ version = "0.0.0"
 dependencies = [
  "bedrock-lab",
  "bedrock-vm",
- "clap",
  "serde",
  "serde_json",
  "tempfile",
@@ -847,6 +846,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_logger",
+ "smite-bedrock",
  "smite-ir",
  "tempfile",
  "thiserror",

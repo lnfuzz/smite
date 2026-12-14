@@ -106,7 +106,7 @@ smitebot status <campaign-id> --summary
 
 ### smitebot bench-exec
 
-Benchmarks Nyx execution speed by running a single input through the target's VM many times. Nyx only: for a bedrock campaign, `smite-bedrock --repeat <n> <sharedir> <input>` reports execs/s and checks that the runs agree. Each execution is a snapshot restore plus one target run, so the results isolate VM/snapshot and target speed from AFL++'s mutation and scheduling overhead.
+Benchmarks Nyx execution speed by running a single input through the target's VM many times. Each execution is a snapshot restore plus one target run, so the results isolate VM/snapshot and target speed from AFL++'s mutation and scheduling overhead.
 
 ```bash
 smitebot bench-exec campaign.toml
@@ -152,6 +152,29 @@ Each per-exec latency is split into two parts read from libnyx's auxiliary buffe
 - **nyx overhead** is the wall time minus that guest runtime: snapshot restore/reset plus hypercall round-trips. `dirty pages/exec` is the number of pages restored each execution, the main driver of that overhead, so a change that dirties more memory (e.g. spawning a process per block) shows up as both higher overhead and more dirty pages.
 
 `coverage determinism` reports how reproducible the target's edge coverage is across the identical executions. Each execution's AFL coverage bitmap is captured and its per-edge hit counts are bucketed with AFL's count classes; an edge whose bucketed count is not identical across all executions is counted as fluctuated, and the denominator is the edges hit at least once. High determinism (close to 100%) means the same input reliably reaches the same code; fluctuation points to nondeterminism (uninitialized memory, timing-dependent branches, ASLR, background threads) that adds noise to the fuzzer's coverage signal. Bucketing means benign loop-trip jitter is not counted.
+
+With a `[bedrock]` table, `bench-exec` boots a bedrock guest instead, and every execution runs in a fresh fork of its checkpoint:
+
+```
+Smite bedrock benchmark
+  target:      ldk/ir
+  sharedir:    /home/erick/smite-bedrock-test/sd-ldk
+  input size:  1 bytes
+  iterations:  1000
+  repeats:     1
+
+  boot + checkpoint: 2.986 s wall, 7.008 s virtual
+  steady-state (fork + target run):
+    execs/sec: 242.4
+    exec time: 4.125 s
+    latency:    min 3.82 ms  mean 4.13 ms  median 3.95 ms  p99 5.67 ms  max 23.38 ms
+    guest time: min 122.2 µs  mean 122.2 µs  median 122.2 µs  p99 122.2 µs  max 122.2 µs
+      (guest time: virtual, retired instructions at the emulated TSC rate)
+    failed iterations: 0 / 1000
+    coverage determinism: 100.0% stable (0 / 2457 edges fluctuated)
+```
+
+In place of Nyx's input execution and overhead split, which comes from QEMU-Nyx's aux buffer, it reports **guest time**: bedrock's virtual clock, which counts retired instructions at its emulated TSC rate, so it measures the target's own work without host noise. `--timeout` is virtual time too, `--max-input-size` does not apply (the guest sizes its own buffer), and `--worker-id` only picks the default `--cpu`.
 
 With `--repeat` greater than 1 each run is reported separately, followed by an aggregate (mean, stddev, and range of execs/sec across runs; coverage determinism is pooled over all runs).
 

@@ -1,28 +1,33 @@
-//! Single-input Nyx benchmark.
+//! Single-input benchmark under Nyx or bedrock.
 //!
-//! Boots the target's Nyx VM and runs one fixed input through it a fixed number
-//! of times, measuring steady-state throughput and per-execution latency.
-//! Because each execution is a snapshot restore plus one target run, the numbers
-//! isolate VM/snapshot and target speed from AFL++'s mutation and scheduling
-//! overhead.
+//! Boots the target's VM and runs one fixed input through it a fixed number of
+//! times, measuring steady-state throughput, per-execution latency, and how
+//! deterministic the target's coverage is. Because each execution starts from
+//! the snapshot, the numbers isolate VM and target speed from AFL++'s mutation
+//! and scheduling overhead.
 //!
-//! Like `start`, `bench-exec` builds the Docker image and sets up the Nyx
-//! sharedir before running. Pass `--no-build` to skip that and reuse an
-//! already-prepared sharedir (e.g. from a prior `start`, `bench-exec`, or
-//! `scripts/setup-nyx.sh`).
+//! [`nyx`] and [`bedrock`] boot and drive their hypervisor and report what it
+//! measures beyond wall time; this module holds the arguments, the report they
+//! share, and coverage tracking. A config with a `[bedrock]` table selects
+//! bedrock.
+//!
+//! Like `start`, `bench-exec` builds the Docker image and sets up the sharedir
+//! before running. Pass `--no-build` to skip that and reuse an already-prepared
+//! sharedir (e.g. from a prior `start` or `bench-exec`).
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Args;
 
-use crate::commands::build::{BuildInputs, run_build};
 use crate::config::CampaignConfig;
 use crate::latency_stats::{LatencyStats, avg_duration, mean_stddev};
-use crate::libnyx::{Libnyx, NyxReturn, PAYLOAD_HEADER_SIZE};
-use crate::utils::{afl_bin_dir, pin_to_cpu, setup_nyx};
+use crate::utils::pin_to_cpu;
+
+mod bedrock;
+mod nyx;
 
 /// Default number of timed executions when `--iterations` is not given.
 const DEFAULT_ITERATIONS: u64 = 1000;
@@ -33,25 +38,6 @@ const MAX_ITERATIONS: u64 = 1_000_000;
 
 /// Upper bound on `--repeat`, which likewise sizes a preallocation.
 const MAX_REPEAT: u32 = 1_000;
-
-/// Guest page size (x86-64 base page, `x86_64_PAGE_SIZE` in QEMU-Nyx) that the
-/// input buffer must be a whole multiple of.
-///
-/// QEMU-Nyx maps the payload buffer into the guest one page at a time and
-/// asserts `shared_payload_buffer_size % x86_64_PAGE_SIZE == 0`
-/// (`nyx_mode/QEMU-Nyx/nyx/memory_access.c`), so any buffer size we pass must be
-/// page-rounded or the VM aborts. AFL++ never trips this because its buffer is a
-/// page-multiple 1 MiB.
-const NYX_PAGE_SIZE: u32 = 4096;
-
-/// Input buffer size the VM is booted with unless `--max-input-size` says
-/// otherwise: AFL++'s `MAX_FILE`, which is what afl-fuzz hands to
-/// `nyx_config_set_input_buffer_size`.
-///
-/// Matching AFL++ by default means the benchmark measures the buffer a real
-/// campaign runs with. Page-aligned, so it satisfies the QEMU-Nyx assertion
-/// above.
-const DEFAULT_MAX_INPUT_SIZE: u32 = 1 << 20;
 
 /// Default per-execution timeout in seconds. An input that runs longer is
 /// reported as a failed (timed-out) iteration rather than hanging the run.
@@ -80,7 +66,7 @@ pub struct BenchExecArgs {
     #[arg(long, short = 'r', default_value_t = 1)]
     repeat: u32,
     /// Nyx worker id for the VM, which namespaces its workdir files so several
-    /// VMs can share a workdir.
+    /// VMs can share a workdir. Under bedrock it only picks the default `--cpu`.
     #[arg(long, default_value_t = 0)]
     worker_id: u32,
     /// CPU to pin the benchmark and its VM to; defaults to `--worker-id`.
@@ -92,11 +78,13 @@ pub struct BenchExecArgs {
     cpu: Option<usize>,
     /// Input buffer size in bytes for the Nyx VM; must be a multiple of 4096.
     ///
-    /// Defaults to AFL++'s 1 MiB, the buffer a real campaign runs with.
-    #[arg(long, default_value_t = DEFAULT_MAX_INPUT_SIZE)]
+    /// Defaults to AFL++'s 1 MiB, the buffer a real campaign runs with. Nyx
+    /// only: a bedrock guest sizes its own buffer.
+    #[arg(long, default_value_t = nyx::DEFAULT_MAX_INPUT_SIZE)]
     max_input_size: u32,
-    /// Per-execution timeout in seconds before an exec is counted as timed out.
-    /// Must be at least 1; Nyx reads zero as "no timeout".
+    /// Per-execution timeout in seconds before an exec is counted as timed out
+    /// (guest virtual time under bedrock). Must be at least 1; Nyx reads zero
+    /// as "no timeout".
     #[arg(long = "timeout", short = 't', default_value_t = BENCH_TIMEOUT_SECS)]
     timeout_secs: u8,
     /// Skip building the image and setting up the sharedir; reuse an existing one.
@@ -124,7 +112,7 @@ impl BenchExecCommand {
         // A zero timeout causes Nyx to silently turn off the timing the
         // benchmark exists to measure.
         if args.timeout_secs == 0 {
-            log::error!("Nyx requires --timeout to be at least 1 second");
+            log::error!("--timeout must be at least 1 second");
             return false;
         }
 
@@ -135,16 +123,6 @@ impl BenchExecCommand {
                 return false;
             }
         };
-        // The latency split reads QEMU-Nyx's aux buffer, which bedrock's
-        // libnyx.so does not emulate.
-        if config.bedrock.is_some() {
-            log::error!(
-                "bench-exec measures Nyx only; for a bedrock campaign run \
-                 `smite-bedrock --repeat <n> <sharedir> <input>` after `smitebot start` \
-                 has prepared the sharedir"
-            );
-            return false;
-        }
 
         let input = match load_input(args) {
             Ok(input) => input,
@@ -153,165 +131,241 @@ impl BenchExecCommand {
                 return false;
             }
         };
-        let max_input_size = match validate_max_input_size(args.max_input_size, input.len()) {
-            Ok(size) => size,
-            Err(e) => {
-                log::error!("{e}");
-                return false;
-            }
-        };
 
-        let Some(libnyx_path) = locate_libnyx(&config) else {
-            return false;
-        };
-
-        if !ensure_sharedir(&config, args.no_build) {
-            return false;
+        match &config.bedrock {
+            None => nyx::execute(&config, args, &input, iterations, repeat),
+            Some(bedrock) => bedrock::execute(&config, bedrock, args, &input, iterations, repeat),
         }
-
-        let libnyx = match Libnyx::load(&libnyx_path) {
-            Ok(lib) => lib,
-            Err(e) => {
-                log::error!("failed to load {}: {e}", libnyx_path.display());
-                return false;
-            }
-        };
-
-        // Pin before booting: libnyx spawns QEMU as a child, so the VM inherits
-        // this affinity mask. Doing it here also pins the timing loop itself.
-        let cpu = args.cpu.unwrap_or(args.worker_id as usize);
-        if let Err(e) = pin_to_cpu(cpu) {
-            log::error!("{e}");
-            return false;
-        }
-        log::info!("pinned to CPU {cpu}");
-
-        // Each repeat is a fresh VM boot so the aggregate captures boot- and
-        // snapshot-level variance, which dominates run-to-run spread.
-        let mut runs = Vec::with_capacity(repeat);
-        for run_index in 0..repeat {
-            if repeat > 1 {
-                log::info!("benchmark run {}/{repeat}", run_index + 1);
-            }
-            match run_once(
-                &libnyx,
-                &config,
-                &input,
-                args,
-                max_input_size,
-                iterations,
-                run_index,
-            ) {
-                Ok(result) => runs.push(result),
-                Err(e) => {
-                    log::error!("{e}");
-                    return false;
-                }
-            }
-        }
-
-        let report = BenchReport {
-            target: format!("{}/{}", config.target, config.scenario),
-            sharedir: config.sharedir.clone(),
-            input_len: input.len(),
-            max_input_size,
-            iterations,
-            runs,
-        };
-        report.print();
-
-        true
     }
 }
 
-/// Boots a fresh VM, times one benchmark run, and tears the VM down.
-fn run_once(
-    libnyx: &Libnyx,
-    config: &CampaignConfig,
-    input: &[u8],
+/// Pins to the benchmark CPU, then boots and measures `repeat` runs, each with
+/// a fresh VM so the aggregate captures boot- and snapshot-level variance.
+///
+/// Pinning comes after the sharedir is built and before booting: a Nyx VM is a
+/// QEMU child that inherits the mask, and a bedrock guest runs on this thread.
+fn measure<D>(
     args: &BenchExecArgs,
-    max_input_size: u32,
-    iterations: usize,
-    run_index: usize,
-) -> Result<RunResult, String> {
-    let workdir = BenchWorkdir::create(&config.output_dir, run_index)
-        .map_err(|e| format!("failed to create benchmark workdir: {e}"))?;
+    repeat: usize,
+    mut run_once: impl FnMut(usize) -> Result<RunResult<D>, String>,
+) -> Option<Vec<RunResult<D>>> {
+    let cpu = args.cpu.unwrap_or(args.worker_id as usize);
+    if let Err(e) = pin_to_cpu(cpu) {
+        log::error!("{e}");
+        return None;
+    }
+    log::info!("pinned to CPU {cpu}");
 
-    // libnyx does not return until the guest reaches the ready-to-fuzz state, so
-    // this call is where VM boot, target init, and root snapshot creation are
-    // paid for (`QemuProcess::new` in libnyx spins until `result.state == 3`).
-    log::info!("booting Nyx VM from {}", config.sharedir.display());
-    let boot_start = Instant::now();
-    let mut vm = libnyx.boot(
-        &config.sharedir,
-        workdir.path(),
-        max_input_size,
-        args.worker_id,
-        args.timeout_secs,
-    )?;
-    let boot_time = boot_start.elapsed();
-
-    // The coverage bitmap lets us measure how deterministic the target's edge
-    // coverage is across identical executions. Skip it if libnyx reports no map.
-    let bitmap_size = vm.bitmap_size();
-    let mut coverage = (bitmap_size > 0).then(|| CoverageTracker::new(bitmap_size));
-    let mut bitmap_buf = vec![0u8; bitmap_size];
-
-    log::info!("running {iterations} timed executions");
-    let mut latencies = Vec::with_capacity(iterations);
-    let mut target_runtimes = Vec::with_capacity(iterations);
-    let mut overheads = Vec::with_capacity(iterations);
-    let mut failed_iterations = 0u64;
-    let mut crash_reports: HashMap<String, u64> = HashMap::new();
-    let mut dirty_pages_total = 0u64;
-    // Throughput is the sum of the timed exec latencies, not the loop's wall
-    // clock.
-    let mut total = Duration::ZERO;
-    for _ in 0..iterations {
-        let exec_start = Instant::now();
-        let stats = vm.exec_with_stats(input);
-        let latency = exec_start.elapsed();
-        total += latency;
-
-        latencies.push(latency);
-        target_runtimes.push(stats.target_runtime);
-        // Overhead is the wall time not spent running the target: snapshot
-        // restore/reset plus hypercall round-trips. Saturating guards the rare
-        // case where the guest-measured runtime rounds above the host latency.
-        overheads.push(latency.saturating_sub(stats.target_runtime));
-        dirty_pages_total += u64::from(stats.dirty_pages);
-        if !stats.result.is_normal() {
-            failed_iterations += 1;
-            // The crash buffer is written for these outcomes and never cleared,
-            // so we only check the buffer when it changes.
-            let report = match stats.result {
-                NyxReturn::Crash | NyxReturn::Abort | NyxReturn::InvalidWriteToPayload => {
-                    vm.crash_report()
-                }
-                _ => None,
-            };
-            let report = report.unwrap_or_else(|| format!("{:?} (no crash report)", stats.result));
-            *crash_reports.entry(report).or_insert(0) += 1;
+    let mut runs = Vec::with_capacity(repeat);
+    for run_index in 0..repeat {
+        if repeat > 1 {
+            log::info!("benchmark run {}/{repeat}", run_index + 1);
         }
+        match run_once(run_index) {
+            Ok(result) => runs.push(result),
+            Err(e) => {
+                log::error!("{e}");
+                return None;
+            }
+        }
+    }
+    Some(runs)
+}
 
-        if let Some(tracker) = coverage.as_mut() {
-            vm.copy_bitmap_into(&mut bitmap_buf);
-            tracker.record(&bitmap_buf);
+/// What a hypervisor measures beyond wall time, and how the report names its
+/// boot and execution steps.
+trait RunDetail: Sized {
+    /// Hypervisor name for the report title.
+    const HYPERVISOR: &'static str;
+    /// What the boot time covers.
+    const BOOT: &'static str;
+    /// What one steady-state execution covers.
+    const EXEC: &'static str;
+
+    /// Appended to a run's boot time.
+    fn boot_note(&self) -> String {
+        String::new()
+    }
+    /// Prints one run's lines after its wall latency.
+    fn print(&self);
+    /// Prints the aggregate's lines after the mean wall latency.
+    fn print_aggregate(details: &[&Self]);
+}
+
+/// Timing results from a single boot+measure run.
+struct RunResult<D> {
+    /// Wall time to boot and reach the snapshot.
+    boot_time: Duration,
+    /// Summed exec latency over the run (throughput denominator); excludes
+    /// harness bookkeeping so it equals `iterations * mean latency`.
+    total: Duration,
+    failed_iterations: u64,
+    /// Per-exec wall time.
+    latency: LatencyStats,
+    /// Edge-coverage stability across the run, if a bitmap was available.
+    coverage: Option<CoverageSummary>,
+    /// Crash reports encountered and counts of occurrences.
+    crash_reports: HashMap<String, u64>,
+    detail: D,
+}
+
+impl<D> RunResult<D> {
+    /// Steady-state throughput for this run.
+    // Execs/sec is a display figure; f64 precision loss on the exec count is
+    // immaterial at any realistic iteration count.
+    #[allow(clippy::cast_precision_loss)]
+    fn execs_per_sec(&self, iterations: usize) -> f64 {
+        iterations as f64 / self.total.as_secs_f64()
+    }
+}
+
+/// A completed benchmark (one or more runs), ready to print.
+struct BenchReport<D> {
+    target: String,
+    sharedir: PathBuf,
+    input_len: usize,
+    /// Largest input the VM accepts.
+    input_buffer: usize,
+    /// Timed executions per run, validated to fit a `usize` before the runs start.
+    iterations: usize,
+    runs: Vec<RunResult<D>>,
+}
+
+impl<D: RunDetail> BenchReport<D> {
+    fn new(
+        config: &CampaignConfig,
+        input_len: usize,
+        input_buffer: usize,
+        iterations: usize,
+        runs: Vec<RunResult<D>>,
+    ) -> Self {
+        Self {
+            target: format!("{}/{}", config.target, config.scenario),
+            sharedir: config.sharedir.clone(),
+            input_len,
+            input_buffer,
+            iterations,
+            runs,
         }
     }
 
-    // `vm` (QEMU shutdown) then `workdir` (rm -rf) drop in reverse order here.
-    Ok(RunResult {
-        boot_time,
-        total,
-        failed_iterations,
-        mean_dirty_pages: mean_u64(dirty_pages_total, iterations),
-        stats: LatencyStats::summarize(&mut latencies),
-        target: LatencyStats::summarize(&mut target_runtimes),
-        overhead: LatencyStats::summarize(&mut overheads),
-        coverage: coverage.map(|c| c.summary()),
-        crash_reports,
-    })
+    fn print(&self) {
+        println!("Smite {} benchmark", D::HYPERVISOR);
+        println!("  target:      {}", self.target);
+        println!("  sharedir:    {}", self.sharedir.display());
+        println!("  input size:  {} bytes", self.input_len);
+        println!("  input buffer:{} bytes", self.input_buffer);
+        println!("  iterations:  {}", self.iterations);
+        println!("  repeats:     {}", self.runs.len());
+
+        for (i, run) in self.runs.iter().enumerate() {
+            self.print_run(i, run);
+        }
+
+        if self.runs.len() > 1 {
+            self.print_aggregate();
+        }
+    }
+
+    /// Prints the full detail for a single run.
+    fn print_run(&self, index: usize, run: &RunResult<D>) {
+        println!();
+        if self.runs.len() > 1 {
+            println!("  run {}/{}:", index + 1, self.runs.len());
+        }
+        println!(
+            "  {}: {}{}",
+            D::BOOT,
+            format_duration(run.boot_time),
+            run.detail.boot_note()
+        );
+        println!("  steady-state ({}):", D::EXEC);
+        println!("    execs/sec: {:.1}", run.execs_per_sec(self.iterations));
+        println!("    exec time: {}", format_duration(run.total));
+        println!(
+            "    latency:   min {}  mean {}  median {}  p99 {}  max {}",
+            format_duration(run.latency.min),
+            format_duration(run.latency.mean),
+            format_duration(run.latency.median),
+            format_duration(run.latency.p99),
+            format_duration(run.latency.max),
+        );
+        run.detail.print();
+        println!(
+            "    failed iterations: {} / {}",
+            run.failed_iterations, self.iterations
+        );
+        print_crash_reports(&run.crash_reports);
+        if let Some(cov) = &run.coverage {
+            println!(
+                "    coverage determinism: {:.1}% stable ({} / {} edges fluctuated)",
+                cov.stable_pct(),
+                cov.fluctuated_edges,
+                cov.executed_edges,
+            );
+        }
+    }
+
+    /// Prints mean (and spread) of each metric across all runs.
+    fn print_aggregate(&self) {
+        let eps: Vec<f64> = self
+            .runs
+            .iter()
+            .map(|r| r.execs_per_sec(self.iterations))
+            .collect();
+        let (eps_mean, eps_stddev) = mean_stddev(&eps);
+        let eps_min = eps.iter().copied().fold(f64::INFINITY, f64::min);
+        let eps_max = eps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let total_failed_iterations: u64 = self.runs.iter().map(|r| r.failed_iterations).sum();
+        let total_execs = self.iterations * self.runs.len();
+        let mean_of = |pick: fn(&RunResult<D>) -> Duration| {
+            format_duration(avg_duration(self.runs.iter().map(pick)))
+        };
+
+        println!();
+        println!("  aggregate over {} runs:", self.runs.len());
+        println!(
+            "    execs/sec: mean {eps_mean:.1}  stddev {eps_stddev:.1}  min {eps_min:.1}  max {eps_max:.1}"
+        );
+        println!("    {}: mean {}", D::BOOT, mean_of(|r| r.boot_time));
+        println!("    latency (mean across runs):");
+        println!(
+            "      min {}  mean {}  median {}  p99 {}  max {}",
+            mean_of(|r| r.latency.min),
+            mean_of(|r| r.latency.mean),
+            mean_of(|r| r.latency.median),
+            mean_of(|r| r.latency.p99),
+            mean_of(|r| r.latency.max),
+        );
+        let details: Vec<&D> = self.runs.iter().map(|r| &r.detail).collect();
+        D::print_aggregate(&details);
+        println!("    failed iterations: {total_failed_iterations} / {total_execs}");
+
+        // Pool the per-run tallies so a report that appears in several runs is
+        // counted once, with its total.
+        let mut pooled_reports: HashMap<String, u64> = HashMap::new();
+        for (report, count) in self.runs.iter().flat_map(|r| &r.crash_reports) {
+            *pooled_reports.entry(report.clone()).or_insert(0) += count;
+        }
+        print_crash_reports(&pooled_reports);
+
+        // Each run measures its own snapshot's determinism; summing the counts
+        // over runs gives a pooled stable percentage (an edge stable in every
+        // run of every boot). Skip if no run produced a bitmap.
+        let covs: Vec<CoverageSummary> = self.runs.iter().filter_map(|r| r.coverage).collect();
+        if !covs.is_empty() {
+            let pooled = CoverageSummary {
+                executed_edges: covs.iter().map(|c| c.executed_edges).sum(),
+                fluctuated_edges: covs.iter().map(|c| c.fluctuated_edges).sum(),
+            };
+            println!(
+                "    coverage determinism: {:.1}% stable ({} / {} edges fluctuated, summed over runs)",
+                pooled.stable_pct(),
+                pooled.fluctuated_edges,
+                pooled.executed_edges,
+            );
+        }
+    }
 }
 
 /// Tracks per-edge coverage stability across the executions of one run.
@@ -414,16 +468,6 @@ impl CoverageSummary {
     }
 }
 
-/// Mean of a summed total over `count` samples, as a float (0.0 if no samples).
-#[allow(clippy::cast_precision_loss)] // display figure; exact precision unneeded
-fn mean_u64(total: u64, count: usize) -> f64 {
-    if count == 0 {
-        0.0
-    } else {
-        total as f64 / count as f64
-    }
-}
-
 /// Validates `--iterations` and returns it as a `usize`, the length the run's
 /// sample vectors are allocated from.
 fn validate_iterations(iterations: u64) -> Result<usize, String> {
@@ -453,30 +497,6 @@ fn validate_repeat(repeat: u32) -> Result<usize, String> {
         .map_err(|_| format!("--repeat is {repeat}, more than this platform can address"))
 }
 
-/// Validates `--max-input-size` against the input it has to carry.
-///
-/// The size reaches QEMU-Nyx verbatim, so it is rejected rather than adjusted:
-/// silently resizing the buffer would change the very thing the benchmark
-/// measures.
-fn validate_max_input_size(size: u32, input_len: usize) -> Result<u32, String> {
-    if size == 0 || !size.is_multiple_of(NYX_PAGE_SIZE) {
-        return Err(format!(
-            "--max-input-size must be a nonzero multiple of {NYX_PAGE_SIZE} (QEMU-Nyx asserts \
-             the payload buffer is page-aligned), got {size}"
-        ));
-    }
-    // Saturating: the sum only has to be compared against a `u32`, so clamping an
-    // absurd length at `u64::MAX` still rejects it, where adding would overflow.
-    if (input_len as u64).saturating_add(u64::from(PAYLOAD_HEADER_SIZE)) > u64::from(size) {
-        return Err(format!(
-            "input is {input_len} bytes and its {PAYLOAD_HEADER_SIZE}-byte length prefix shares \
-             the buffer, but --max-input-size is {size}; raise it (the guest allocates the whole \
-             buffer every execution, so it must fit the VM's RAM)"
-        ));
-    }
-    Ok(size)
-}
-
 /// Loads the input to benchmark, defaulting to a single zero byte.
 fn load_input(args: &BenchExecArgs) -> Result<Vec<u8>, String> {
     match &args.input {
@@ -484,270 +504,6 @@ fn load_input(args: &BenchExecArgs) -> Result<Vec<u8>, String> {
             fs::read(path).map_err(|e| format!("failed to read input {}: {e}", path.display()))
         }
         None => Ok(vec![0u8]),
-    }
-}
-
-/// Validates `aflpp_path` and locates `libnyx.so`, returning its path.
-///
-/// AFL++'s Nyx build is required both to prepare the sharedir (setup-nyx.sh)
-/// and to drive the VM at runtime, so it is checked before either.
-fn locate_libnyx(config: &CampaignConfig) -> Option<PathBuf> {
-    if !config.aflpp_path.exists() {
-        log::error!("aflpp_path does not exist: {}", config.aflpp_path.display());
-        return None;
-    }
-
-    let libnyx_path = afl_bin_dir(&config.aflpp_path).join("libnyx.so");
-    if !libnyx_path.exists() {
-        log::error!(
-            "{} not found; build AFL++ with Nyx support (see nyx_mode/README.md)",
-            libnyx_path.display()
-        );
-        return None;
-    }
-
-    Some(libnyx_path)
-}
-
-/// Builds the image and sets up the sharedir, or (when `no_build`) verifies an
-/// existing sharedir is present.
-///
-/// libnyx writes `config.ron` into the sharedir during setup-nyx.sh; its
-/// absence means the sharedir was never prepared.
-fn ensure_sharedir(config: &CampaignConfig, no_build: bool) -> bool {
-    if no_build {
-        let config_ron = config.sharedir.join("config.ron");
-        if !config_ron.exists() {
-            log::error!(
-                "Nyx sharedir is not set up ({} missing); drop --no-build, or run \
-                 `smitebot start` / scripts/setup-nyx.sh first",
-                config_ron.display()
-            );
-            return false;
-        }
-        return true;
-    }
-
-    let image = config.image_tag();
-    log::info!("building Docker image {image}");
-    if !run_build(&BuildInputs::from_config(config, &image)) {
-        return false;
-    }
-
-    log::info!("setting up Nyx sharedir at {}", config.sharedir.display());
-    setup_nyx(config, &image)
-}
-
-/// A dedicated scratch directory for libnyx, removed on drop.
-///
-/// libnyx wipes its workdir on startup, so it must not be shared with campaign
-/// output. A unique per-process directory keeps concurrent benchmarks isolated.
-struct BenchWorkdir {
-    path: PathBuf,
-}
-
-impl BenchWorkdir {
-    fn create(output_dir: &Path, run_index: usize) -> std::io::Result<Self> {
-        let path = output_dir.join(format!(".bench-{}-{run_index}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for BenchWorkdir {
-    fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir_all(&self.path) {
-            log::debug!(
-                "failed to remove benchmark workdir {}: {e}",
-                self.path.display()
-            );
-        }
-    }
-}
-
-/// Timing results from a single boot+measure run.
-struct RunResult {
-    /// Wall time of `libnyx.boot`: VM boot, target init, and snapshot creation.
-    boot_time: Duration,
-    /// Summed exec latency over the run (throughput denominator); excludes
-    /// harness bookkeeping so it equals `iterations * mean latency`.
-    total: Duration,
-    failed_iterations: u64,
-    /// Mean pages restored per execution (the Nyx overhead's main driver).
-    mean_dirty_pages: f64,
-    /// Per-exec wall time (target run + Nyx overhead).
-    stats: LatencyStats,
-    /// Per-exec guest runtime of the target alone (the "true" input execution).
-    target: LatencyStats,
-    /// Per-exec Nyx overhead (wall time minus target runtime).
-    overhead: LatencyStats,
-    /// Edge-coverage stability across the run, if a bitmap was available.
-    coverage: Option<CoverageSummary>,
-    /// Crash reports encountered and counts of occurrences.
-    crash_reports: HashMap<String, u64>,
-}
-
-impl RunResult {
-    /// Steady-state throughput for this run.
-    // Execs/sec is a display figure; f64 precision loss on the exec count is
-    // immaterial at any realistic iteration count.
-    #[allow(clippy::cast_precision_loss)]
-    fn execs_per_sec(&self, iterations: usize) -> f64 {
-        iterations as f64 / self.total.as_secs_f64()
-    }
-}
-
-/// A completed benchmark (one or more runs), ready to print.
-struct BenchReport {
-    target: String,
-    sharedir: PathBuf,
-    input_len: usize,
-    max_input_size: u32,
-    /// Timed executions per run, validated to fit a `usize` before the runs start.
-    iterations: usize,
-    runs: Vec<RunResult>,
-}
-
-impl BenchReport {
-    fn print(&self) {
-        println!("Smite Nyx benchmark");
-        println!("  target:      {}", self.target);
-        println!("  sharedir:    {}", self.sharedir.display());
-        println!("  input size:  {} bytes", self.input_len);
-        println!("  input buffer:{} bytes", self.max_input_size);
-        println!("  iterations:  {}", self.iterations);
-        println!("  repeats:     {}", self.runs.len());
-
-        for (i, run) in self.runs.iter().enumerate() {
-            self.print_run(i, run);
-        }
-
-        if self.runs.len() > 1 {
-            self.print_aggregate();
-        }
-    }
-
-    /// Prints the full detail for a single run.
-    fn print_run(&self, index: usize, run: &RunResult) {
-        println!();
-        if self.runs.len() > 1 {
-            println!("  run {}/{}:", index + 1, self.runs.len());
-        }
-        println!(
-            "  boot + snapshot creation: {}",
-            format_duration(run.boot_time)
-        );
-        println!("  steady-state (snapshot restore + target run):");
-        println!("    execs/sec: {:.1}", run.execs_per_sec(self.iterations));
-        println!("    exec time: {}", format_duration(run.total));
-        println!(
-            "    latency:   min {}  mean {}  median {}  p99 {}  max {}",
-            format_duration(run.stats.min),
-            format_duration(run.stats.mean),
-            format_duration(run.stats.median),
-            format_duration(run.stats.p99),
-            format_duration(run.stats.max),
-        );
-        // Split the per-exec latency into the target's own guest runtime and the
-        // Nyx machinery around it, so a change's effect on real target work is
-        // visible separately from snapshot restore cost.
-        println!(
-            "    input execution: mean {}  median {}   (guest runtime)",
-            format_duration(run.target.mean),
-            format_duration(run.target.median),
-        );
-        println!(
-            "    nyx overhead:    mean {}  median {}   (restore + reset + ipc; {:.0} dirty pages/exec)",
-            format_duration(run.overhead.mean),
-            format_duration(run.overhead.median),
-            run.mean_dirty_pages,
-        );
-        println!(
-            "    failed iterations: {} / {}",
-            run.failed_iterations, self.iterations
-        );
-        print_crash_reports(&run.crash_reports);
-        if let Some(cov) = &run.coverage {
-            println!(
-                "    coverage determinism: {:.1}% stable ({} / {} edges fluctuated)",
-                cov.stable_pct(),
-                cov.fluctuated_edges,
-                cov.executed_edges,
-            );
-        }
-    }
-
-    /// Prints mean (and spread) of each metric across all runs.
-    fn print_aggregate(&self) {
-        let eps: Vec<f64> = self
-            .runs
-            .iter()
-            .map(|r| r.execs_per_sec(self.iterations))
-            .collect();
-        let (eps_mean, eps_stddev) = mean_stddev(&eps);
-        let eps_min = eps.iter().copied().fold(f64::INFINITY, f64::min);
-        let eps_max = eps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let total_failed_iterations: u64 = self.runs.iter().map(|r| r.failed_iterations).sum();
-        let total_execs = self.iterations * self.runs.len();
-
-        println!();
-        println!("  aggregate over {} runs:", self.runs.len());
-        println!(
-            "    execs/sec: mean {eps_mean:.1}  stddev {eps_stddev:.1}  min {eps_min:.1}  max {eps_max:.1}"
-        );
-        println!(
-            "    boot + snapshot: mean {}",
-            format_duration(avg_duration(self.runs.iter().map(|r| r.boot_time)))
-        );
-        println!("    latency (mean across runs):");
-        println!(
-            "      min {}  mean {}  median {}  p99 {}  max {}",
-            format_duration(avg_duration(self.runs.iter().map(|r| r.stats.min))),
-            format_duration(avg_duration(self.runs.iter().map(|r| r.stats.mean))),
-            format_duration(avg_duration(self.runs.iter().map(|r| r.stats.median))),
-            format_duration(avg_duration(self.runs.iter().map(|r| r.stats.p99))),
-            format_duration(avg_duration(self.runs.iter().map(|r| r.stats.max))),
-        );
-        println!(
-            "    input execution (mean across runs): mean {}  median {}",
-            format_duration(avg_duration(self.runs.iter().map(|r| r.target.mean))),
-            format_duration(avg_duration(self.runs.iter().map(|r| r.target.median))),
-        );
-        println!(
-            "    nyx overhead (mean across runs):     mean {}  median {}",
-            format_duration(avg_duration(self.runs.iter().map(|r| r.overhead.mean))),
-            format_duration(avg_duration(self.runs.iter().map(|r| r.overhead.median))),
-        );
-        println!("    failed iterations: {total_failed_iterations} / {total_execs}");
-
-        // Pool the per-run tallies so a report that appears in several runs is
-        // counted once, with its total.
-        let mut pooled_reports: HashMap<String, u64> = HashMap::new();
-        for (report, count) in self.runs.iter().flat_map(|r| &r.crash_reports) {
-            *pooled_reports.entry(report.clone()).or_insert(0) += count;
-        }
-        print_crash_reports(&pooled_reports);
-
-        // Each run measures its own snapshot's determinism; summing the counts
-        // over runs gives a pooled stable percentage (an edge stable in every
-        // run of every boot). Skip if no run produced a bitmap.
-        let covs: Vec<CoverageSummary> = self.runs.iter().filter_map(|r| r.coverage).collect();
-        if !covs.is_empty() {
-            let pooled = CoverageSummary {
-                executed_edges: covs.iter().map(|c| c.executed_edges).sum(),
-                fluctuated_edges: covs.iter().map(|c| c.fluctuated_edges).sum(),
-            };
-            println!(
-                "    coverage determinism: {:.1}% stable ({} / {} edges fluctuated, summed over runs)",
-                pooled.stable_pct(),
-                pooled.fluctuated_edges,
-                pooled.executed_edges,
-            );
-        }
     }
 }
 
@@ -786,14 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn default_max_input_size_matches_afl_and_is_page_aligned() {
-        // AFL++'s MAX_FILE, and a page multiple so it never trips the QEMU-Nyx
-        // payload-buffer assertion.
-        assert_eq!(DEFAULT_MAX_INPUT_SIZE, 1_048_576);
-        assert_eq!(DEFAULT_MAX_INPUT_SIZE % NYX_PAGE_SIZE, 0);
-    }
-
-    #[test]
     fn validate_iterations_accepts_up_to_the_cap() {
         assert!(validate_iterations(0).is_err());
         assert_eq!(validate_iterations(1), Ok(1));
@@ -823,46 +571,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_max_input_size_passes_a_size_the_input_fits() {
-        // The size is used as given, never shrunk to the input: a smaller buffer
-        // than the default is the point of the flag.
-        assert_eq!(validate_max_input_size(4096, 1), Ok(4096));
-        assert_eq!(validate_max_input_size(4096, 4092), Ok(4096));
-        assert_eq!(
-            validate_max_input_size(DEFAULT_MAX_INPUT_SIZE, 10),
-            Ok(DEFAULT_MAX_INPUT_SIZE)
-        );
-        // Above AFL++'s default is allowed; the guest just has to have the RAM.
-        assert_eq!(validate_max_input_size(4 << 20, 2 << 20), Ok(4 << 20));
-    }
-
-    #[test]
-    fn validate_max_input_size_rejects_input_larger_than_the_buffer() {
-        // An input filling the buffer exactly leaves no room for the length
-        // prefix, so it is rejected just like one past the buffer.
-        for len in [4093usize, 4096, 4097, usize::MAX] {
-            let err = validate_max_input_size(4096, len).unwrap_err();
-            assert!(err.contains("--max-input-size"), "{err}");
-        }
-        // The default buffer carries anything four bytes short of 1 MiB.
-        let max_len = DEFAULT_MAX_INPUT_SIZE - PAYLOAD_HEADER_SIZE;
-        assert!(validate_max_input_size(DEFAULT_MAX_INPUT_SIZE, max_len as usize).is_ok());
-        assert!(validate_max_input_size(DEFAULT_MAX_INPUT_SIZE, max_len as usize + 1).is_err());
-    }
-
-    #[test]
-    fn validate_max_input_size_rejects_a_non_page_aligned_size() {
-        // These reach QEMU-Nyx verbatim and would abort the VM on its
-        // page-multiple assertion, so they are caught here instead.
-        for size in [1u32, 4095, 4097, 1_000_000] {
-            let err = validate_max_input_size(size, 0).unwrap_err();
-            assert!(err.contains("multiple"), "{err}");
-        }
-        // Zero is page-aligned by arithmetic but is not a usable buffer.
-        assert!(validate_max_input_size(0, 0).is_err());
-    }
-
-    #[test]
     fn load_input_defaults_to_zero_byte() {
         let args = BenchExecArgs {
             path: PathBuf::from("unused.toml"),
@@ -871,7 +579,7 @@ mod tests {
             repeat: 1,
             worker_id: 0,
             cpu: None,
-            max_input_size: DEFAULT_MAX_INPUT_SIZE,
+            max_input_size: nyx::DEFAULT_MAX_INPUT_SIZE,
             timeout_secs: BENCH_TIMEOUT_SECS,
             no_build: false,
         };
@@ -890,7 +598,7 @@ mod tests {
             repeat: 1,
             worker_id: 0,
             cpu: None,
-            max_input_size: DEFAULT_MAX_INPUT_SIZE,
+            max_input_size: nyx::DEFAULT_MAX_INPUT_SIZE,
             timeout_secs: BENCH_TIMEOUT_SECS,
             no_build: false,
         };
@@ -906,7 +614,7 @@ mod tests {
             repeat: 1,
             worker_id: 0,
             cpu: None,
-            max_input_size: DEFAULT_MAX_INPUT_SIZE,
+            max_input_size: nyx::DEFAULT_MAX_INPUT_SIZE,
             timeout_secs: BENCH_TIMEOUT_SECS,
             no_build: false,
         };
@@ -989,25 +697,5 @@ mod tests {
         assert_eq!(summary.executed_edges, 0);
         assert_eq!(summary.fluctuated_edges, 0);
         assert!((summary.stable_pct() - 100.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn bench_workdir_is_removed_on_drop() {
-        let base = tempfile::tempdir().unwrap();
-        let path = {
-            let workdir = BenchWorkdir::create(base.path(), 0).unwrap();
-            let p = workdir.path().to_path_buf();
-            assert!(p.exists());
-            p
-        };
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn bench_workdir_is_unique_per_run_index() {
-        let base = tempfile::tempdir().unwrap();
-        let a = BenchWorkdir::create(base.path(), 0).unwrap();
-        let b = BenchWorkdir::create(base.path(), 1).unwrap();
-        assert_ne!(a.path(), b.path());
     }
 }
