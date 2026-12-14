@@ -1,25 +1,37 @@
 #!/usr/bin/env bash
 #
-# Pack a smite workload image into an initramfs for bedrock.
+# Create a bedrock sharedir from a smite workload image.
 #
-# Usage: ./scripts/setup-bedrock.sh <docker-image> <out.cpio.gz>
+# Usage: ./scripts/setup-bedrock.sh <sharedir> <docker-image> <vmlinux>
+#
+# Environment Variables:
+#   BEDROCK_MEM_MB: Guest memory in MB (default: 4096).
 #
 # Example:
-#   ./scripts/setup-bedrock.sh smite-ldk-ir /tmp/smite-ldk-ir.cpio.gz
+#   ./scripts/setup-bedrock.sh /tmp/smite-ldk-bedrock smite-ldk-ir ~/bedrock/result/vmlinux
 #
-# The image's whole filesystem becomes the guest's root, and the guest boots
-# its /bedrock-init (smite-bedrock-sys/guest/init.c), which runs /init.sh. The
-# image must be built from this tree's workloads/<target>/Dockerfile.
+# Writes <sharedir>/initramfs.cpio.gz, the image's whole filesystem, and
+# <sharedir>/bedrock.json, the guest config smite-bedrock and its libnyx.so
+# read. The guest boots the image's /bedrock-init (smite-bedrock-sys/guest/
+# init.c), which runs /init.sh, so the image must be built from this tree's
+# workloads/<target>/Dockerfile. vmlinux is bedrock's patched guest kernel.
 
 set -euo pipefail
 
-if [ $# -ne 2 ]; then
-    echo "Usage: $0 <docker-image> <out.cpio.gz>"
+if [ $# -ne 3 ]; then
+    echo "Usage: $0 <sharedir> <docker-image> <vmlinux>"
     exit 1
 fi
 
-DOCKER_IMAGE="$1"
-OUT="$2"
+SHAREDIR="$1"
+DOCKER_IMAGE="$2"
+VMLINUX="$3"
+MEM_MB="${BEDROCK_MEM_MB:-4096}"
+
+if [ ! -f "$VMLINUX" ]; then
+    echo "Error: guest kernel '$VMLINUX' not found."
+    exit 1
+fi
 
 if ! docker image inspect "$DOCKER_IMAGE" > /dev/null 2>&1; then
     echo "Error: Docker image '$DOCKER_IMAGE' not found."
@@ -35,5 +47,14 @@ if ! docker cp "$CONTAINER:/bedrock-init" - > /dev/null 2>&1; then
     exit 1
 fi
 
-docker export "$CONTAINER" | "$(dirname "$0")/tar2cpio.py" | gzip -1 > "$OUT"
-echo "$OUT: $(du -h "$OUT" | cut -f1)"
+mkdir -p "$SHAREDIR"
+docker export "$CONTAINER" | "$(dirname "$0")/tar2cpio.py" | gzip -1 > "$SHAREDIR/initramfs.cpio.gz"
+cat > "$SHAREDIR/bedrock.json" << EOF
+{
+  "vmlinux": "$(realpath "$VMLINUX")",
+  "initramfs": "initramfs.cpio.gz",
+  "memory_mb": $MEM_MB,
+  "setup_timeout_secs": 600
+}
+EOF
+echo "$SHAREDIR: initramfs $(du -h "$SHAREDIR/initramfs.cpio.gz" | cut -f1), ${MEM_MB} MB guest"

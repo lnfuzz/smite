@@ -767,6 +767,9 @@ dependencies = [
  "bedrock-lab",
  "bedrock-vm",
  "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

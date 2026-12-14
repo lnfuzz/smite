@@ -1,7 +1,8 @@
 //! Runs smite scenarios in a bedrock VM.
 //!
-//! [`Guest::boot`] boots a workload image packed by `scripts/setup-bedrock.sh`
-//! and checkpoints where the scenario asks for its first input.
+//! [`Guest::boot`] boots a workload image from a sharedir prepared by
+//! `scripts/setup-bedrock.sh` and checkpoints where the scenario asks for its
+//! first input.
 //! [`Guest::exec`] runs each input in a fresh copy-on-write fork of that
 //! checkpoint, so every input starts from the same bits.
 
@@ -13,6 +14,10 @@ use bedrock_lab::{
     Checkpoint, Event, EventSink, FuzzOutcome, LabOpts, RngMode, RunOutcome, VirtDuration, VirtTime,
 };
 use bedrock_vm::{ExitKind, LinuxBootConfig, VmBuilder, load_kernel};
+use serde::Deserialize;
+
+/// The guest config in a sharedir, written by `scripts/setup-bedrock.sh`.
+pub const SHAREDIR_CONFIG: &str = "bedrock.json";
 
 /// `rdinit` starts smite-bedrock-sys's init from the image. The UART is the
 /// only console: the image has no `bedrock-console.ko`.
@@ -37,6 +42,11 @@ pub enum Error {
     Bedrock {
         action: &'static str,
         source: BoxError,
+    },
+    #[error("failed to parse {}: {source}", path.display())]
+    Config {
+        path: PathBuf,
+        source: serde_json::Error,
     },
     #[error("{reason}\n--- guest console ---\n{console}")]
     Setup { reason: String, console: String },
@@ -94,6 +104,36 @@ pub struct GuestConfig {
     /// Keep the scenario's logs on the console after the snapshot
     /// (`SMITE_BEDROCK_LOG`).
     pub guest_log: bool,
+}
+
+/// The on-disk form of [`GuestConfig`], in [`SHAREDIR_CONFIG`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedirConfig {
+    vmlinux: PathBuf,
+    initramfs: PathBuf,
+    memory_mb: usize,
+    setup_timeout_secs: u64,
+}
+
+impl GuestConfig {
+    /// Loads [`SHAREDIR_CONFIG`] from `sharedir`, resolving relative paths
+    /// against it. `guest_log` starts off.
+    ///
+    /// # Errors
+    /// Fails if the file can't be read or parsed.
+    pub fn load(sharedir: &Path) -> Result<Self, Error> {
+        let path = sharedir.join(SHAREDIR_CONFIG);
+        let config: SharedirConfig = serde_json::from_slice(&read(&path)?)
+            .map_err(|source| Error::Config { path, source })?;
+        Ok(Self {
+            vmlinux: sharedir.join(config.vmlinux),
+            initramfs: sharedir.join(config.initramfs),
+            memory_mb: config.memory_mb,
+            setup_timeout: Duration::from_secs(config.setup_timeout_secs),
+            guest_log: false,
+        })
+    }
 }
 
 /// How a test case ended.
@@ -302,5 +342,43 @@ impl Guest {
     #[must_use]
     pub fn take_console(&self) -> Vec<u8> {
         self.console.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_resolves_relative_paths_against_the_sharedir() {
+        let sharedir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            sharedir.path().join(SHAREDIR_CONFIG),
+            r#"{"vmlinux": "/boot/vmlinux", "initramfs": "initramfs.cpio.gz",
+                "memory_mb": 8192, "setup_timeout_secs": 30}"#,
+        )
+        .unwrap();
+
+        let config = GuestConfig::load(sharedir.path()).unwrap();
+        assert_eq!(config.vmlinux, Path::new("/boot/vmlinux"));
+        assert_eq!(config.initramfs, sharedir.path().join("initramfs.cpio.gz"));
+        assert_eq!(config.memory_mb, 8192);
+        assert_eq!(config.setup_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn load_rejects_unknown_keys() {
+        let sharedir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            sharedir.path().join(SHAREDIR_CONFIG),
+            r#"{"vmlinux": "v", "initramfs": "i", "memory_mb": 1,
+                "setup_timeout_secs": 1, "memory": 2}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            GuestConfig::load(sharedir.path()),
+            Err(Error::Config { .. })
+        ));
     }
 }

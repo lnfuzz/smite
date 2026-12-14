@@ -88,10 +88,8 @@ There is no fuzzer for it yet: `smite-bedrock` replays inputs, checks that repea
 
 ```bash
 smitebot build --target ldk --scenario ir
-./scripts/setup-bedrock.sh smite-ldk-ir /tmp/smite-ldk-ir.cpio.gz
-cargo run --release -p smite-bedrock -- \
-    --vmlinux <bedrock>/result-guest-kernel/vmlinux --initramfs /tmp/smite-ldk-ir.cpio.gz \
-    --repeat 3 /tmp/smite-out/0/queue
+./scripts/setup-bedrock.sh /tmp/smite-ldk-bedrock smite-ldk-ir <bedrock>/result-guest-kernel/vmlinux
+cargo run --release -p smite-bedrock -- --repeat 3 /tmp/smite-ldk-bedrock /tmp/smite-out/0/queue
 ```
 
 ### Local Mode
@@ -141,7 +139,7 @@ workloads/
   eclair/           # Eclair fuzzing workload (Dockerfile, init script, instrumentation agent)
 scripts/
   setup-nyx.sh              # Helper to create Nyx sharedirs
-  setup-bedrock.sh          # Pack a workload image into a bedrock initramfs
+  setup-bedrock.sh          # Create a bedrock sharedir from a workload image
   tar2cpio.py               # Convert a tar stream to an initramfs cpio, keeping hard links
   enable-vmware-backdoor.sh # Enable KVM VMware backdoor for Nyx
   coverage-report.sh        # Generate a coverage report for any scenario

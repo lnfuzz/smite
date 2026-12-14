@@ -14,22 +14,6 @@ use smite_bedrock::{Guest, GuestConfig, Outcome};
 #[derive(Debug, Parser)]
 #[command(about = "Replay inputs in a bedrock VM booted from a smite workload image")]
 struct Args {
-    /// Guest kernel ELF, built with bedrock's guest patches.
-    #[arg(long)]
-    vmlinux: PathBuf,
-
-    /// Workload image packed by `scripts/setup-bedrock.sh`.
-    #[arg(long)]
-    initramfs: PathBuf,
-
-    /// Guest memory in MiB.
-    #[arg(long, default_value_t = 4096)]
-    memory_mb: usize,
-
-    /// Virtual-time budget for boot and scenario setup, in seconds.
-    #[arg(long, default_value_t = 600)]
-    setup_timeout: u64,
-
     /// Virtual-time budget per input, in milliseconds.
     #[arg(short = 't', long, default_value_t = 2000)]
     timeout_ms: u64,
@@ -45,6 +29,9 @@ struct Args {
     /// Print the guest console for every input, not only for failures.
     #[arg(short, long)]
     verbose: bool,
+
+    /// Sharedir prepared by `scripts/setup-bedrock.sh`.
+    sharedir: PathBuf,
 
     /// Input files, or directories whose files are all run.
     #[arg(required = true)]
@@ -183,14 +170,17 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut config = match GuestConfig::load(&args.sharedir) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    config.guest_log = args.guest_log;
+
     let boot_started = Instant::now();
-    let mut guest = match Guest::boot(&GuestConfig {
-        vmlinux: args.vmlinux.clone(),
-        initramfs: args.initramfs.clone(),
-        memory_mb: args.memory_mb,
-        setup_timeout: Duration::from_secs(args.setup_timeout),
-        guest_log: args.guest_log,
-    }) {
+    let mut guest = match Guest::boot(&config) {
         Ok(guest) => guest,
         Err(e) => {
             eprintln!("boot failed: {e}");
