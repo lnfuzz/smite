@@ -1,12 +1,16 @@
-//! Fuzz input delivery for Nyx and local modes.
+//! Fuzz input delivery for Nyx, bedrock and local modes.
 //!
 //! The [`Runner`] trait abstracts how fuzz inputs reach a scenario.
-//! [`NyxRunner`] (requires the `nyx` cargo feature) communicates with
-//! the Nyx hypervisor for fast snapshot-based fuzzing.  [`LocalRunner`]
-//! reads input from a file or stdin for crash reproduction.
-//! [`StdRunner`] auto-selects between them based on the `SMITE_NYX`
-//! environment variable.
+//! [`NyxRunner`] (requires the `nyx` cargo feature) and [`BedrockRunner`]
+//! (requires the `bedrock` cargo feature) communicate with their hypervisor
+//! for snapshot-based fuzzing.  [`LocalRunner`] reads input from a file or
+//! stdin for crash reproduction.  [`StdRunner`] selects one from the
+//! `SMITE_NYX` and `SMITE_BEDROCK` environment variables.
 
+#[cfg(feature = "bedrock")]
+use smite_bedrock_sys::{
+    bedrock_fail, bedrock_get_fuzz_input, bedrock_init, bedrock_release, bedrock_skip,
+};
 #[cfg(feature = "nyx")]
 use smite_nyx_sys::{nyx_fail, nyx_get_fuzz_input, nyx_init, nyx_release, nyx_skip};
 
@@ -78,12 +82,21 @@ impl Runner for LocalRunner {
 }
 
 /// Fails the test case with `message` through `fail`, the backend's C entry point.
-#[cfg(feature = "nyx")]
+#[cfg(any(feature = "nyx", feature = "bedrock"))]
 fn fail_with(fail: unsafe extern "C" fn(*const std::ffi::c_char), message: &str) {
     let c_message = std::ffi::CString::new(message).unwrap_or_default();
     // SAFETY: `fail` expects a null-terminated C string, which CString
     // guarantees. The pointer is valid for the duration of the call.
     unsafe { fail(c_message.as_ptr()) }
+}
+
+/// Turns logging off for the fuzz inputs unless `forward_logs` is set: without
+/// it nobody reads the guest's logs, so writing them only costs time.
+#[cfg(any(feature = "nyx", feature = "bedrock"))]
+fn silence_unread_logs(forward_logs: bool) {
+    if !forward_logs {
+        log::set_max_level(log::LevelFilter::Off);
+    }
 }
 
 #[cfg(feature = "nyx")]
@@ -120,11 +133,7 @@ impl Runner for NyxRunner {
 
     fn get_fuzz_input(&self) -> Vec<u8> {
         create_startup_complete_marker();
-        // Turn logging off for the fuzz inputs, unless nyx_log sends it to the
-        // host: Nyx ignores the guest's output anyway.
-        if !self.forward_logs {
-            log::set_max_level(log::LevelFilter::Off);
-        }
+        silence_unread_logs(self.forward_logs);
 
         let mut data = vec![0u8; self.max_input_size];
         // SAFETY: We pass a valid pointer to an allocated buffer of exactly
@@ -159,15 +168,81 @@ impl Drop for NyxRunner {
     }
 }
 
-/// `StdRunner` automatically selects `NyxRunner` when the `SMITE_NYX` environment
-/// variable is set (and the `nyx` feature is enabled), otherwise falls back to
-/// `LocalRunner`.
+/// `BedrockRunner` takes inputs from the bedrock hypervisor, which forks a
+/// fresh copy-on-write VM from the snapshot for every test case.
+#[cfg(feature = "bedrock")]
+pub struct BedrockRunner {
+    max_input_size: usize,
+    /// `SMITE_BEDROCK_LOG` is set: logs keep going to the serial console
+    /// after the snapshot.
+    forward_logs: bool,
+}
+
+#[cfg(feature = "bedrock")]
+impl Runner for BedrockRunner {
+    fn new() -> Self {
+        // SAFETY: bedrock_init must be called once before the other agent
+        // functions; it aborts the VM on a second call. StdRunner creates
+        // BedrockRunner only once.
+        let max_input_size = unsafe { bedrock_init() };
+        Self {
+            max_input_size,
+            forward_logs: std::env::var("SMITE_BEDROCK_LOG").is_ok(),
+        }
+    }
+
+    fn report_panics(&self) {
+        std::panic::set_hook(Box::new(|info| fail_with(bedrock_fail, &info.to_string())));
+    }
+
+    fn get_fuzz_input(&self) -> Vec<u8> {
+        create_startup_complete_marker();
+        silence_unread_logs(self.forward_logs);
+
+        let mut data = vec![0u8; self.max_input_size];
+        // SAFETY: data is a valid buffer of max_input_size bytes, and the agent
+        // writes at most that many and returns the length written.
+        let len = unsafe { bedrock_get_fuzz_input(data.as_mut_ptr(), data.len()) };
+        data.truncate(len);
+        data
+    }
+
+    fn fail(&self, message: &str) {
+        fail_with(bedrock_fail, message);
+    }
+
+    fn skip(&self) {
+        // SAFETY: called after bedrock_get_fuzz_input registered the input
+        // buffer; the agent reports the skip and the host ends the VM.
+        unsafe {
+            bedrock_skip();
+        }
+    }
+}
+
+#[cfg(feature = "bedrock")]
+impl Drop for BedrockRunner {
+    fn drop(&mut self) {
+        // SAFETY: reports the test case as passed, after which the host ends
+        // the VM. Before the first input it shuts the VM down instead.
+        unsafe {
+            bedrock_release();
+        }
+    }
+}
+
+/// `StdRunner` selects `NyxRunner` when `SMITE_NYX` is set, `BedrockRunner`
+/// when `SMITE_BEDROCK` is set (each only if its cargo feature is enabled), and
+/// `LocalRunner` otherwise.
 ///
-/// This allows the same binary to work in both Nyx mode and local reproduction mode.
+/// This allows the same binary to work under either hypervisor and in local
+/// reproduction mode.
 pub enum StdRunner {
     Local(LocalRunner),
     #[cfg(feature = "nyx")]
     Nyx(NyxRunner),
+    #[cfg(feature = "bedrock")]
+    Bedrock(BedrockRunner),
 }
 
 impl Runner for StdRunner {
@@ -175,6 +250,10 @@ impl Runner for StdRunner {
         #[cfg(feature = "nyx")]
         if std::env::var("SMITE_NYX").is_ok() {
             return Self::Nyx(NyxRunner::new());
+        }
+        #[cfg(feature = "bedrock")]
+        if std::env::var("SMITE_BEDROCK").is_ok() {
+            return Self::Bedrock(BedrockRunner::new());
         }
         Self::Local(LocalRunner::new())
     }
@@ -184,6 +263,8 @@ impl Runner for StdRunner {
             Self::Local(r) => r.init_logging(),
             #[cfg(feature = "nyx")]
             Self::Nyx(r) => r.init_logging(),
+            #[cfg(feature = "bedrock")]
+            Self::Bedrock(r) => r.init_logging(),
         }
     }
 
@@ -192,6 +273,8 @@ impl Runner for StdRunner {
             Self::Local(r) => r.report_panics(),
             #[cfg(feature = "nyx")]
             Self::Nyx(r) => r.report_panics(),
+            #[cfg(feature = "bedrock")]
+            Self::Bedrock(r) => r.report_panics(),
         }
     }
 
@@ -200,6 +283,8 @@ impl Runner for StdRunner {
             Self::Local(r) => r.get_fuzz_input(),
             #[cfg(feature = "nyx")]
             Self::Nyx(r) => r.get_fuzz_input(),
+            #[cfg(feature = "bedrock")]
+            Self::Bedrock(r) => r.get_fuzz_input(),
         }
     }
 
@@ -208,6 +293,8 @@ impl Runner for StdRunner {
             Self::Local(r) => r.fail(message),
             #[cfg(feature = "nyx")]
             Self::Nyx(r) => r.fail(message),
+            #[cfg(feature = "bedrock")]
+            Self::Bedrock(r) => r.fail(message),
         }
     }
 
@@ -216,6 +303,8 @@ impl Runner for StdRunner {
             Self::Local(r) => r.skip(),
             #[cfg(feature = "nyx")]
             Self::Nyx(r) => r.skip(),
+            #[cfg(feature = "bedrock")]
+            Self::Bedrock(r) => r.skip(),
         }
     }
 }

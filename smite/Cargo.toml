@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 nyx = ["dep:smite-nyx-sys"]
+bedrock = ["dep:smite-bedrock-sys"]
 
 [lints]
 workspace = true
@@ -27,6 +28,7 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = [
 chacha20 = { version = "0.10", default-features = false }
 
 smite-nyx-sys = { path = "../smite-nyx-sys", optional = true }
+smite-bedrock-sys = { path = "../smite-bedrock-sys", optional = true }
 
 # Process management (Unix only - Windows not supported)
 nix = { version = "0.31", default-features = false, features = [

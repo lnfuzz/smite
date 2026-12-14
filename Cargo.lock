@@ -665,6 +665,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_logger",
+ "smite-bedrock-sys",
  "smite-nyx-sys",
  "tempfile",
  "thiserror",

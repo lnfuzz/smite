@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 nyx = ["smite/nyx", "dep:smite-nyx-sys"]
+bedrock = ["smite/bedrock"]
 
 [lints]
 workspace = true

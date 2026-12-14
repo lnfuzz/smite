@@ -97,8 +97,8 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
 
     use crate::runners::{Runner, StdRunner};
 
-    // Initialize the runner before the scenario. This is important when
-    // using Nyx to ensure nyx_init is called before spawning targets.
+    // Initialize the runner before the scenario: under a hypervisor it creates
+    // the coverage map that the targets must inherit when they spawn.
     let runner = StdRunner::new();
     runner.init_logging();
     runner.report_panics();
@@ -114,7 +114,7 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
 
     log::info!("Scenario initialized! Executing input...");
 
-    // In Nyx mode the snapshot is taken here and a new fuzz input is provided each reset.
+    // Under a hypervisor the snapshot is taken here and a new fuzz input is provided each reset.
     let input = runner.get_fuzz_input();
 
     match scenario.run(&input) {
@@ -131,9 +131,9 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
 
     log::info!("Test case ran successfully!");
 
-    // Drop runner before scenario. This provides a huge speedup in Nyx
-    // mode since nyx_release() resets the VM before scenario cleanup
-    // ever runs.
+    // Drop runner before scenario. This provides a huge speedup under a
+    // hypervisor, since the release ends the test case before scenario
+    // cleanup ever runs.
     #[allow(clippy::drop_non_drop)]
     drop(runner);
 
