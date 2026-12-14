@@ -119,11 +119,17 @@ mkdir -p "$OUTPUT_DIR/covdata"
 # LND merge step writes to a separate merged directory
 [ "$TARGET" = "lnd" ] && mkdir -p "$OUTPUT_DIR/merged"
 
-# Minimum expected Go coverage file size. Go's coverage runtime writes metadata
-# first, then counters. Under high parallel load, processes may exit before
-# counters are flushed, producing truncated files. We set this after the first
-# input to detect truncated files in subsequent runs.
-MIN_COV_SIZE=0
+# Checks whether a coverage directory contains coverage data.
+has_coverage() {
+    local covdir="$1"
+    if [ "$TARGET" = "lnd" ]; then
+        # Go writes covmeta.* files at startup but doesn't write the actual
+        # covcounters.* files until clean exit.
+        ls "$covdir"/covcounters.* >/dev/null 2>&1
+    else
+        [ -n "$(ls -A "$covdir" 2>/dev/null)" ]
+    fi
+}
 
 # Runs a single corpus input through the scenario and collects coverage data.
 #
@@ -149,21 +155,7 @@ run_input() {
             "$DOCKER_IMAGE" \
             "$SCENARIO_BIN" >/dev/null 2>&1 || true
 
-        # Check if coverage data was produced
-        if [ -n "$(ls -A "$covdir" 2>/dev/null)" ]; then
-            # LND: also verify file size (Go coverage can be truncated under load)
-            if [ "$TARGET" = "lnd" ]; then
-                local covfile
-                covfile=$(ls "$covdir"/covcounters.* 2>/dev/null | head -1)
-                if [ -f "$covfile" ]; then
-                    local size
-                    size=$(stat -c%s "$covfile" 2>/dev/null || echo 0)
-                    [ "$size" -ge "$MIN_COV_SIZE" ] && return 0
-                fi
-            else
-                return 0
-            fi
-        fi
+        has_coverage "$covdir" && return 0
 
         # Retry with backoff
         sleep $((attempt + 1))
@@ -172,8 +164,7 @@ run_input() {
     echo "Warning: input-$i ($input_name) coverage may be incomplete after $max_retries attempts" >&2
 }
 
-# Run first input to verify the Docker image works (and for LND, establish
-# coverage file size baseline).
+# Run first input to verify the Docker image works.
 echo "Running first input as smoke test..."
 FIRST_INPUT=$(find "$CORPUS_DIR" -maxdepth 1 -type f | head -1)
 if [ -z "$FIRST_INPUT" ]; then
@@ -183,20 +174,11 @@ fi
 FIRST_NAME=$(basename "$FIRST_INPUT")
 run_input 0 "$FIRST_NAME"
 
-if [ -z "$(ls -A "$OUTPUT_DIR/covdata/input-0" 2>/dev/null)" ]; then
+if ! has_coverage "$OUTPUT_DIR/covdata/input-0"; then
     echo "Error: First input produced no coverage data"
     exit 1
 fi
-
-if [ "$TARGET" = "lnd" ]; then
-    # Establish baseline file size for truncation detection
-    BASELINE_FILE=$(ls "$OUTPUT_DIR/covdata/input-0"/covcounters.* 2>/dev/null | head -1)
-    BASELINE_SIZE=$(stat -c%s "$BASELINE_FILE")
-    MIN_COV_SIZE=$((BASELINE_SIZE - 1000))
-    echo "Baseline coverage file size: $BASELINE_SIZE bytes (min threshold: $MIN_COV_SIZE)"
-else
-    echo "Smoke test passed"
-fi
+echo "Smoke test passed"
 
 echo "Processing remaining $((INPUT_COUNT - 1)) inputs with $MAX_JOBS parallel jobs..."
 
