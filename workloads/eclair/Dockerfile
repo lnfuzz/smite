@@ -83,7 +83,7 @@ COPY smitebot/ smitebot/
 COPY smite-scenarios/ smite-scenarios/
 RUN set -eu; for f in smite-scenarios/src/bin/eclair_*.rs; do \
         TARGET_MAP_SIZE=$(cat /tmp/eclair-edge-count.txt) \
-            cargo build -p smite-scenarios --bin "$(basename $f .rs)" --release --features nyx; \
+            cargo build -p smite-scenarios --bin "$(basename $f .rs)" --release --features nyx,bedrock; \
     done
 
 # Build JVM crash handler shared libraries, LD_PRELOADed into the JVM to
@@ -94,6 +94,10 @@ RUN cc -shared -fPIC -DENABLE_NYX -DNO_PT_NYX \
     smite-nyx-sys/src/jvm-crash-handler.c -o /nyx-jvm-crash-handler.so && \
     cc -shared -fPIC \
     smite-nyx-sys/src/jvm-crash-handler.c -o /jvm-crash-handler.so
+
+# PID 1 when the image boots under bedrock (scripts/setup-bedrock.sh).
+RUN cc -static -O2 -I smite-bedrock-sys/src \
+    smite-bedrock-sys/guest/init.c -o /bedrock-init
 
 # Runtime image.
 FROM eclipse-temurin:21-jre
@@ -112,6 +116,7 @@ COPY --from=builder /usr/local/lib/libeclair-sancov.so /usr/local/lib/libeclair-
 
 # Copy crash handlers and eclair scenario binary
 COPY --from=builder /nyx-jvm-crash-handler.so /jvm-crash-handler.so /
+COPY --from=builder /bedrock-init /
 COPY --from=builder /smite/target/release/eclair_${SCENARIO} /eclair-scenario
 
 # Default to the local crash handler; init.sh overrides with the Nyx version.

@@ -140,7 +140,7 @@ COPY smitebot/ smitebot/
 COPY smite-scenarios/ smite-scenarios/
 RUN set -eu; for f in smite-scenarios/src/bin/cln_*.rs; do \
         TARGET_MAP_SIZE=$(cat /tmp/total-map-size) \
-            cargo build -p smite-scenarios --bin "$(basename $f .rs)" --release --features nyx; \
+            cargo build -p smite-scenarios --bin "$(basename $f .rs)" --release --features nyx,bedrock; \
     done
 
 # Build crash handler shared libraries, LD_PRELOADed into CLN to bypass its
@@ -156,6 +156,10 @@ RUN clang-${LLVM_V} -fPIC -DENABLE_NYX -DCATCH_SIGNALS -DNO_PT_NYX -D_GNU_SOURCE
     smite-nyx-sys/src/nyx-crash-handler.c -ldl -shared -o /nyx-crash-handler.so && \
     clang-${LLVM_V} -fPIC -DCATCH_SIGNALS -D_GNU_SOURCE \
     smite-nyx-sys/src/nyx-crash-handler.c -ldl -shared -o /crash-handler.so
+
+# PID 1 when the image boots under bedrock (scripts/setup-bedrock.sh).
+RUN clang-${LLVM_V} -static -O2 -I smite-bedrock-sys/src \
+    smite-bedrock-sys/guest/init.c -o /bedrock-init
 
 # Runtime image
 FROM debian:bookworm-slim
@@ -180,6 +184,7 @@ COPY --from=builder /usr/local/bin/bitcoin-cli /usr/local/bin/bitcoin-cli
 
 # Copy crash handlers and cln-scenario binary
 COPY --from=builder /nyx-crash-handler.so /crash-handler.so /
+COPY --from=builder /bedrock-init /
 COPY --from=builder /smite/target/release/cln_${SCENARIO} /cln-scenario
 
 # Default to the local crash handler; init.sh overrides with the Nyx version.
