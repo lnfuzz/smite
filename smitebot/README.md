@@ -1,6 +1,6 @@
 # smitebot
 
-`smitebot` is the Smite automation CLI. It orchestrates fuzzing campaigns against Lightning Network implementations using AFL++ and Nyx, reducing multi-step manual workflows to single commands.
+`smitebot` is the Smite automation CLI. It orchestrates fuzzing campaigns against Lightning Network implementations using AFL++ under Nyx or bedrock, reducing multi-step manual workflows to single commands.
 
 ## Install
 
@@ -21,22 +21,39 @@ Campaign settings are stored in a TOML file. See [`sample-campaign.toml`](sample
 | `runners`      | yes      | Number of parallel AFL++ instances to launch (must be at least 1).                        |
 | `seed_dir`     | no       | Directory containing seed inputs; omit to start from an empty corpus.                     |
 | `output_dir`   | yes      | AFL++ output directory for findings and stats.                                            |
-| `sharedir`     | yes      | Nyx shared directory path; created automatically by `smitebot start`.                     |
+| `sharedir`     | yes      | Nyx or bedrock shared directory path; created automatically by `smitebot start`.          |
 | `image`        | no       | Docker image tag override; defaults to `smite-<target>-<scenario>`.                       |
 | `tmux_session` | no       | Custom tmux session name; defaults to the campaign ID. Must not contain `:`, `.`, or `#`. |
 | `afl_env`      | no       | Extra environment variables passed to AFL++ instances.                                    |
 | `afl_flags`    | no       | Extra CLI flags appended to `afl-fuzz`.                                                   |
 | `nyx_log`      | no       | Write each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log` (default `false`).  |
+| `[bedrock]`    | no       | Fuzz under bedrock instead of Nyx; see [Bedrock](#bedrock).                               |
 
 Only runner 0 boots the VM and runs the scenario setup. The other runners start from its snapshot. With only `nyx_log` set, runner 0's `nyx.log` has the boot and Nyx agent init output, and the scenario's output if setup fails. The other runners' logs stay empty unless a scenario process dies without reporting to Nyx.
 
 To log the scenario too, export `SMITE_NYX_LOG=1` in the workload's `init.sh`. Runner 0 then logs setup and fuzzing, and the other runners log fuzzing.
 
+### Bedrock
+
+A `[bedrock]` table runs the campaign under [bedrock](https://github.com/oss-garage/bedrock), a deterministic hypervisor, instead of Nyx. It needs a bare-metal Intel host with `bedrock.ko` loaded; `smitebot doctor campaign.toml` checks it.
+
+| Field       | Required | Description                                                                 |
+| ----------- | -------- | --------------------------------------------------------------------------- |
+| `vmlinux`   | yes      | bedrock's patched guest kernel.                                             |
+| `memory_mb` | no       | Guest memory per runner in MB; defaults to 4096, or 8192 for `eclair`.      |
+
+```toml
+[bedrock]
+vmlinux = "/home/user/bedrock/result/vmlinux"
+```
+
+The runners are the same `afl-fuzz -Y` processes as under Nyx: `smitebot start` builds `smite-bedrock-libnyx` and sets `AFL_PATH` so AFL++ loads it in place of its own `libnyx.so`, and prepares the sharedir with `scripts/setup-bedrock.sh`. A bedrock checkpoint can't be shared across processes, so every runner boots its own guest and reserves its `memory_mb` of RAM up front; `start` refuses a campaign whose runners don't fit in available memory. `-t` timeouts count guest virtual time. `nyx_log` gets the guest console, with the scenario's logs included.
+
 ## Commands
 
 ### smitebot start
 
-Launches a fuzzing campaign. Builds the Docker image, sets up the Nyx sharedir, spawns parallel AFL++ instances inside a tmux session (one window per runner), and attaches to the session.
+Launches a fuzzing campaign. Builds the Docker image, sets up the Nyx or bedrock sharedir, spawns parallel AFL++ instances inside a tmux session (one window per runner), and attaches to the session.
 
 ```bash
 smitebot start campaign.toml
@@ -67,7 +84,7 @@ Campaign state is saved to `~/.smitebot/runs/<campaign-id>/state.json` for use b
 
 ### smitebot stop
 
-Stops a running campaign: reaps every runner's process group — afl-fuzz and its Nyx QEMU child, which shares the group — tears down the tmux session, and records the stop time in `state.json`.
+Stops a running campaign: reaps every runner's process group — afl-fuzz and its Nyx QEMU child, which shares the group; a bedrock VM runs inside afl-fuzz itself — tears down the tmux session, and records the stop time in `state.json`.
 
 ```bash
 smitebot stop <campaign-id>
@@ -89,7 +106,7 @@ smitebot status <campaign-id> --summary
 
 ### smitebot bench-exec
 
-Benchmarks Nyx execution speed by running a single input through the target's VM many times. Each execution is a snapshot restore plus one target run, so the results isolate VM/snapshot and target speed from AFL++'s mutation and scheduling overhead.
+Benchmarks Nyx execution speed by running a single input through the target's VM many times. Nyx only: for a bedrock campaign, `smite-bedrock --repeat <n> <sharedir> <input>` reports execs/s and checks that the runs agree. Each execution is a snapshot restore plus one target run, so the results isolate VM/snapshot and target speed from AFL++'s mutation and scheduling overhead.
 
 ```bash
 smitebot bench-exec campaign.toml
@@ -184,9 +201,10 @@ smitebot doctor campaign.toml --aflpp-path ~/other-aflpp
 
 - `--aflpp-path`: Path to AFL++ source tree. Required when no config file is provided.
 - `--smite-dir`: Path to the smite repository root; overrides the config value.
+- `--bedrock`: Check bedrock prerequisites instead of Nyx's; implied by a config with a `[bedrock]` table.
 - `--json`: Emit machine-readable JSON output.
 
-Checks performed:
+Checks performed for Nyx:
 
 - `x86_64` architecture
 - CPU virtualization enabled (`vmx` or `svm`)
@@ -198,6 +216,8 @@ Checks performed:
 - Required host tools (`bash`, `python`, `python3`, `tmux`)
 - Required Smite scripts are present and executable
 - Required workload Dockerfiles are present
+
+For bedrock, the hypervisor checks become: Intel VT-x (`vmx`), `/dev/bedrock` openable, and the configured guest kernel present. The Nyx-only checks (`/dev/kvm`, `libnyx.so` and packer, VMware backdoor, `python`, `setup-nyx.sh`, `enable-vmware-backdoor.sh`) give way to `scripts/setup-bedrock.sh` and `scripts/tar2cpio.py`.
 
 JSON output example:
 

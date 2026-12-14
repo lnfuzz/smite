@@ -244,7 +244,13 @@ fn execute_minimize(args: &MinimizeArgs) -> bool {
 
     let stage_dir = runs_dir.join(&args.campaign_id).join(".corpus-stage");
     let result = stage_inputs(&sources, &stage_dir)
-        && run_afl_cmin(&afl_cmin, &stage_dir, &output, &state.sharedir);
+        && run_afl_cmin(
+            &afl_cmin,
+            &stage_dir,
+            &output,
+            &state.sharedir,
+            state.afl_path.as_deref(),
+        );
 
     // Remove the staging corpus, including on a staging failure; the minimized
     // output in `output` is what the user keeps. Ignore NotFound — staging may
@@ -261,19 +267,29 @@ fn execute_minimize(args: &MinimizeArgs) -> bool {
 }
 
 /// Runs `afl-cmin -X` over `input`, writing the minimized corpus to `output`.
-fn run_afl_cmin(afl_cmin: &Path, input: &Path, output: &Path, sharedir: &Path) -> bool {
+/// `afl_path`, set for bedrock campaigns, makes it load smite's bedrock
+/// `libnyx.so` instead of AFL++'s.
+fn run_afl_cmin(
+    afl_cmin: &Path,
+    input: &Path,
+    output: &Path,
+    sharedir: &Path,
+    afl_path: Option<&Path>,
+) -> bool {
     log::info!("running afl-cmin on {}", input.display());
     log::info!("output: {}", output.display());
 
-    let status = match Command::new(afl_cmin)
-        .arg("-i")
+    let mut cmd = Command::new(afl_cmin);
+    cmd.arg("-i")
         .arg(input)
         .arg("-o")
         .arg(output)
         .arg("-X")
-        .arg(sharedir)
-        .status()
-    {
+        .arg(sharedir);
+    if let Some(afl_path) = afl_path {
+        cmd.env("AFL_PATH", afl_path);
+    }
+    let status = match cmd.status() {
         Ok(s) => s,
         Err(e) => {
             log::error!("failed to run {}: {e}", afl_cmin.display());
@@ -396,6 +412,7 @@ mod tests {
                 .map(|id| RunnerState { id, pid: None })
                 .collect(),
             aflpp_path: None,
+            afl_path: None,
         }
     }
 

@@ -34,6 +34,13 @@ sharedir = "/tmp/smite-nyx"
 # Scenario logs also need SMITE_NYX_LOG=1 in the workload's init.sh.
 # nyx_log = true
 
+# Fuzz under bedrock instead of Nyx, on a bare-metal Intel host with bedrock.ko
+# loaded. sharedir then holds a bedrock sharedir, and each runner reserves
+# memory_mb of RAM up front (default 4096, 8192 for eclair).
+# [bedrock]
+# vmlinux = "/home/user/bedrock/result/vmlinux"
+# memory_mb = 4096
+
 # Extra CLI flags appended to afl-fuzz.
 # afl_flags = ["-t", "1000+"]
 

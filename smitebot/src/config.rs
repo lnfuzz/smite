@@ -43,6 +43,38 @@ pub struct CampaignConfig {
     /// Writes each runner's Nyx hprintf output to `<output_dir>/<id>/nyx.log`.
     #[serde(default)]
     pub nyx_log: bool,
+    /// Fuzz under bedrock instead of Nyx: the runners load smite's bedrock
+    /// `libnyx.so` in place of AFL++'s.
+    pub bedrock: Option<BedrockConfig>,
+}
+
+/// The `[bedrock]` table: what a bedrock guest needs beyond the image.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BedrockConfig {
+    /// bedrock's patched guest kernel (`vmlinux`).
+    pub vmlinux: PathBuf,
+    /// Guest memory per runner in MB; defaults to [`BedrockConfig::default_memory_mb`].
+    pub memory_mb: Option<u32>,
+}
+
+impl BedrockConfig {
+    /// Guest memory every runner reserves: bedrock allocates it in full when
+    /// the VM is created.
+    #[must_use]
+    pub fn guest_memory_mb(&self, target: Target) -> u32 {
+        self.memory_mb
+            .unwrap_or_else(|| Self::default_memory_mb(target))
+    }
+
+    /// Eclair's image and JVM heap need twice what the other targets do.
+    #[must_use]
+    pub fn default_memory_mb(target: Target) -> u32 {
+        match target {
+            Target::Eclair => 8192,
+            Target::Lnd | Target::Cln | Target::Ldk => 4096,
+        }
+    }
 }
 
 /// Lightning Network implementation to target.
@@ -90,6 +122,8 @@ pub enum ConfigError {
     EmptyImage,
     #[error("invalid tmux_session: {0}")]
     InvalidTmuxSessionName(String),
+    #[error("bedrock.memory_mb must be at least 1")]
+    InvalidBedrockMemory,
 }
 
 /// Returns an error string if `smite-scenarios/src/bin/{target}_{scenario}.rs` does not exist
@@ -168,6 +202,15 @@ impl CampaignConfig {
             .join("libsmite_ir_mutator.so")
     }
 
+    /// The `AFL_PATH` AFL++ tools need to load smite's bedrock `libnyx.so`
+    /// (`smite-bedrock-libnyx`), or `None` under Nyx, where they load AFL++'s.
+    #[must_use]
+    pub fn afl_path(&self) -> Option<PathBuf> {
+        self.bedrock
+            .as_ref()
+            .map(|_| self.smite_dir.join("target").join("release"))
+    }
+
     /// Checks that referenced filesystem paths exist and are usable.
     ///
     /// Returns a list of error descriptions. An empty list means all paths are
@@ -199,6 +242,14 @@ impl CampaignConfig {
         {
             errors.push(err);
         }
+        if let Some(bedrock) = &self.bedrock
+            && !bedrock.vmlinux.is_file()
+        {
+            errors.push(format!(
+                "bedrock.vmlinux does not exist: {}",
+                bedrock.vmlinux.display()
+            ));
+        }
         errors
     }
 
@@ -211,6 +262,13 @@ impl CampaignConfig {
         }
         if self.image.as_ref().is_some_and(String::is_empty) {
             return Err(ConfigError::EmptyImage);
+        }
+        if self
+            .bedrock
+            .as_ref()
+            .is_some_and(|b| b.memory_mb == Some(0))
+        {
+            return Err(ConfigError::InvalidBedrockMemory);
         }
         if let Some(session) = &self.tmux_session {
             if session.is_empty() {
@@ -634,6 +692,67 @@ sharedir = "/tmp/smite-nyx"
 
         let errors = config.check_paths();
         assert!(!errors.iter().any(|e| e.contains("seed_dir")));
+    }
+
+    const BEDROCK_TABLE: &str = "\n[bedrock]\nvmlinux = \"/boot/vmlinux\"\n";
+
+    #[test]
+    fn bedrock_table_selects_bedrock_and_defaults_memory_per_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), &format!("{VALID_CONFIG}{BEDROCK_TABLE}"));
+        let config = CampaignConfig::load(&path).unwrap();
+
+        let bedrock = config.bedrock.as_ref().unwrap();
+        assert_eq!(bedrock.vmlinux, PathBuf::from("/boot/vmlinux"));
+        assert_eq!(bedrock.guest_memory_mb(Target::Lnd), 4096);
+        assert_eq!(bedrock.guest_memory_mb(Target::Eclair), 8192);
+        assert_eq!(config.afl_path(), Some(PathBuf::from("./target/release")));
+    }
+
+    #[test]
+    fn nyx_campaign_has_no_afl_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CampaignConfig::load(&write_config(dir.path(), VALID_CONFIG)).unwrap();
+        assert!(config.bedrock.is_none());
+        assert_eq!(config.afl_path(), None);
+    }
+
+    #[test]
+    fn bedrock_memory_overrides_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("{VALID_CONFIG}{BEDROCK_TABLE}memory_mb = 2048\n");
+        let config = CampaignConfig::load(&write_config(dir.path(), &content)).unwrap();
+        let bedrock = config.bedrock.as_ref().unwrap();
+        assert_eq!(bedrock.guest_memory_mb(Target::Eclair), 2048);
+    }
+
+    #[test]
+    fn load_rejects_zero_bedrock_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("{VALID_CONFIG}{BEDROCK_TABLE}memory_mb = 0\n");
+        let err = CampaignConfig::load(&write_config(dir.path(), &content)).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidBedrockMemory));
+    }
+
+    #[test]
+    fn load_rejects_unknown_bedrock_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("{VALID_CONFIG}{BEDROCK_TABLE}memory = 2048\n");
+        let err = CampaignConfig::load(&write_config(dir.path(), &content)).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
+    }
+
+    #[test]
+    fn check_paths_reports_missing_bedrock_vmlinux() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), &format!("{VALID_CONFIG}{BEDROCK_TABLE}"));
+        let config = CampaignConfig::load(&path).unwrap();
+
+        let errors = config.check_paths();
+        assert!(
+            errors.iter().any(|e| e.contains("bedrock.vmlinux")),
+            "missing vmlinux not reported: {errors:?}"
+        );
     }
 
     #[test]

@@ -481,6 +481,7 @@ mod tests {
                 .map(|id| RunnerState { id, pid: None })
                 .collect(),
             aflpp_path: None,
+            afl_path: None,
         }
     }
 

@@ -43,6 +43,10 @@ pub struct CampaignState {
     pub runners: Vec<RunnerState>,
     /// Path to the AFL++ source tree; used by `corpus minimize` to locate `afl-cmin`.
     pub aflpp_path: Option<PathBuf>,
+    /// `AFL_PATH` for AFL++ tools to load smite's bedrock `libnyx.so`; `None`
+    /// for Nyx campaigns (see [`CampaignConfig::afl_path`]).
+    #[serde(default)]
+    pub afl_path: Option<PathBuf>,
 }
 
 /// Lifecycle status of a campaign.
@@ -131,6 +135,7 @@ impl CampaignState {
             tmux_session,
             runners: Vec::new(),
             aflpp_path: Some(config.aflpp_path.clone()),
+            afl_path: config.afl_path(),
         }
     }
 
@@ -233,6 +238,7 @@ mod tests {
                 },
             ],
             aflpp_path: Some(PathBuf::from("/home/user/AFLplusplus")),
+            afl_path: None,
         }
     }
 
@@ -386,6 +392,19 @@ sharedir = "/tmp/nyx"
 
         let loaded = CampaignState::load(&path).unwrap();
         assert_eq!(loaded.stop_time, None);
+    }
+
+    #[test]
+    fn load_defaults_afl_path_when_absent() {
+        // state.json files written before afl_path existed are Nyx campaigns.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let json = serde_json::to_string(&sample_state()).unwrap();
+        let without = json.replace(r#","afl_path":null"#, "");
+        assert!(!without.contains("afl_path"));
+        fs::write(&path, without).unwrap();
+
+        assert_eq!(CampaignState::load(&path).unwrap().afl_path, None);
     }
 
     #[test]

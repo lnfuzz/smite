@@ -4,7 +4,8 @@
 //! that group and keeps the group id even after it orphans. So a group-directed
 //! kill (`pkill -g <pgid>`) reaps the QEMU too — which a plain `tmux kill-session`
 //! does not (it leaks QEMU). Nyx QEMU did not exit on SIGTERM in testing, so the
-//! kill escalates SIGTERM -> SIGKILL.
+//! kill escalates SIGTERM -> SIGKILL. Under bedrock the VM runs inside afl-fuzz
+//! itself, so the same kill covers it.
 
 use std::process::Command;
 use std::thread;
@@ -77,7 +78,7 @@ impl StopCommand {
         } else {
             log::error!(
                 "campaign {} stopped, but some processes survived SIGKILL; \
-                 inspect with `pgrep -a qemu` and kill them manually",
+                 inspect with `pgrep -a 'afl-fuzz|qemu'` and kill them manually",
                 state.id
             );
         }
@@ -97,7 +98,7 @@ fn terminate_runners(state: &CampaignState) -> bool {
     if !tmux::session_exists(&state.tmux_session) {
         log::warn!(
             "no live tmux session for campaign {}; nothing to reap \
-             (if runners leaked — e.g. the session was killed manually — check `pgrep -a qemu`)",
+             (if runners leaked — e.g. the session was killed manually — check `pgrep -a 'afl-fuzz|qemu'`)",
             state.id,
         );
         return true;
@@ -108,7 +109,7 @@ fn terminate_runners(state: &CampaignState) -> bool {
         Err(e) => {
             log::error!(
                 "could not read runner PIDs from tmux for campaign {}: {e}; \
-                 not reaping — runners may still be alive, check `pgrep -a qemu`",
+                 not reaping — runners may still be alive, check `pgrep -a 'afl-fuzz|qemu'`",
                 state.id,
             );
             return false;

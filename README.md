@@ -106,7 +106,7 @@ AFL_CUSTOM_MUTATOR_ONLY=1 AFL_FRAMESHIFT_DISABLE=1 \
     afl-fuzz -X -t 2000 -i <seeds> -o /tmp/smite-out -- /tmp/smite-ldk-bedrock
 ```
 
-`-t` is guest virtual time. `smitebot start` still prepares a Nyx sharedir, so run `afl-fuzz` directly for now.
+`-t` is guest virtual time. For a full campaign, add a `[bedrock]` table to the config and run `smitebot start` as for Nyx; see [smitebot/README.md](smitebot/README.md#bedrock).
 
 ### Local Mode
 

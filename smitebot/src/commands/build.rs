@@ -218,6 +218,7 @@ mod tests {
             afl_flags: Vec::new(),
             tmux_session: None,
             nyx_log: false,
+            bedrock: None,
         }
     }
 

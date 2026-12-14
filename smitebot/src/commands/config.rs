@@ -34,10 +34,20 @@ struct ConfigReport {
     sharedir: String,
     image: String,
     nyx_log: bool,
+    /// `null` for Nyx campaigns.
+    bedrock: Option<BedrockReport>,
     afl_env: HashMap<String, String>,
     afl_flags: Vec<String>,
     errors: Vec<String>,
     valid: bool,
+}
+
+/// The resolved `[bedrock]` table in [`ConfigReport`].
+#[derive(Debug, Serialize)]
+struct BedrockReport {
+    vmlinux: String,
+    /// Guest memory per runner, with the per-target default applied.
+    memory_mb: u32,
 }
 
 /// JSON-serializable error report when config fails to load.
@@ -67,6 +77,10 @@ impl ConfigCommand {
                         sharedir: config.sharedir.display().to_string(),
                         image: config.image_tag(),
                         nyx_log: config.nyx_log,
+                        bedrock: config.bedrock.as_ref().map(|b| BedrockReport {
+                            vmlinux: b.vmlinux.display().to_string(),
+                            memory_mb: b.guest_memory_mb(config.target),
+                        }),
                         afl_env: config.afl_env.clone(),
                         afl_flags: config.afl_flags.clone(),
                         errors,
@@ -89,6 +103,14 @@ impl ConfigCommand {
                     println!("sharedir:   {}", config.sharedir.display());
                     println!("image:      {}", config.image_tag());
                     println!("nyx_log:    {}", config.nyx_log);
+                    match &config.bedrock {
+                        None => println!("backend:    nyx"),
+                        Some(b) => println!(
+                            "backend:    bedrock (vmlinux {}, {} MB per runner)",
+                            b.vmlinux.display(),
+                            b.guest_memory_mb(config.target)
+                        ),
+                    }
                     for (key, val) in &config.afl_env {
                         println!("afl_env:    {key}={val}");
                     }
@@ -136,6 +158,10 @@ mod tests {
             sharedir: "/tmp/nyx".to_string(),
             image: "smite-lnd-encrypted_bytes".to_string(),
             nyx_log: true,
+            bedrock: Some(BedrockReport {
+                vmlinux: "/boot/vmlinux".to_string(),
+                memory_mb: 4096,
+            }),
             afl_env: HashMap::from([("AFL_KEEP_TIMEOUTS".to_string(), "1".to_string())]),
             afl_flags: vec!["-t".to_string(), "1000+".to_string()],
             errors: vec!["aflpp_path does not exist: /home/user/AFLplusplus".to_string()],
@@ -150,6 +176,7 @@ mod tests {
         assert_eq!(parsed["valid"], false);
         assert_eq!(parsed["seed_dir"], "/tmp/seeds");
         assert_eq!(parsed["nyx_log"], true);
+        assert_eq!(parsed["bedrock"]["memory_mb"], 4096);
         assert_eq!(parsed["afl_env"]["AFL_KEEP_TIMEOUTS"], "1");
         assert_eq!(parsed["afl_flags"][0], "-t");
         assert_eq!(

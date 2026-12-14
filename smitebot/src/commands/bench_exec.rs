@@ -135,6 +135,16 @@ impl BenchExecCommand {
                 return false;
             }
         };
+        // The latency split reads QEMU-Nyx's aux buffer, which bedrock's
+        // libnyx.so does not emulate.
+        if config.bedrock.is_some() {
+            log::error!(
+                "bench-exec measures Nyx only; for a bedrock campaign run \
+                 `smite-bedrock --repeat <n> <sharedir> <input>` after `smitebot start` \
+                 has prepared the sharedir"
+            );
+            return false;
+        }
 
         let input = match load_input(args) {
             Ok(input) => input,

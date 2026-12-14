@@ -1,8 +1,12 @@
 //! Campaign launch orchestration.
 //!
-//! Builds the Docker image, prepares the Nyx sharedir, spawns parallel
-//! `afl-fuzz` processes inside a tmux session, and persists campaign state so
-//! that `stop` and `status` can manage the running campaign later.
+//! Builds the Docker image, prepares the Nyx or bedrock sharedir, spawns
+//! parallel `afl-fuzz` processes inside a tmux session, and persists campaign
+//! state so that `stop` and `status` can manage the running campaign later.
+//!
+//! Under bedrock the runners are the same `afl-fuzz -Y` processes, with
+//! `AFL_PATH` pointing them at smite's bedrock `libnyx.so`; each boots its own
+//! guest, since a bedrock checkpoint can't be shared across processes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +20,10 @@ use crate::commands::build::{BuildInputs, run_build};
 use crate::config::CampaignConfig;
 use crate::state::{CampaignState, RunnerState, Status};
 use crate::tmux;
-use crate::utils::{afl_bin_dir, command_stdout, docker_image_id, setup_nyx, shell_quote};
+use crate::utils::{
+    afl_bin_dir, command_stdout, docker_image_id, mem_available_mb, setup_bedrock, setup_nyx,
+    shell_quote,
+};
 
 /// How long to wait for `fuzzer_stats` before treating alive runners as started.
 ///
@@ -93,6 +100,11 @@ impl StartCommand {
             return false;
         }
 
+        if let Err(e) = check_bedrock_memory(&config, mem_available_mb()) {
+            log::error!("{e}");
+            return false;
+        }
+
         let image = config.image_tag();
 
         log::info!("building Docker image {image}");
@@ -101,12 +113,11 @@ impl StartCommand {
             return false;
         }
 
-        if config.scenario.starts_with("ir") && !build_ir_mutator(&config.smite_dir) {
+        if !build_host_libraries(&config) {
             return false;
         }
 
-        log::info!("setting up Nyx sharedir at {}", config.sharedir.display());
-        if !setup_nyx(&config, &image) {
+        if !prepare_sharedir(&config, &image) {
             return false;
         }
 
@@ -161,6 +172,24 @@ impl StartCommand {
         }
 
         true
+    }
+}
+
+/// Prepares the sharedir the runners fuzz: a Nyx one, or a bedrock one when
+/// the config has a `[bedrock]` table.
+fn prepare_sharedir(config: &CampaignConfig, image: &str) -> bool {
+    match &config.bedrock {
+        None => {
+            log::info!("setting up Nyx sharedir at {}", config.sharedir.display());
+            setup_nyx(config, image)
+        }
+        Some(bedrock) => {
+            log::info!(
+                "setting up bedrock sharedir at {}",
+                config.sharedir.display()
+            );
+            setup_bedrock(config, bedrock, image)
+        }
     }
 }
 
@@ -468,13 +497,7 @@ fn runner_strategy(
 
 /// Returns a suggested `AFL_TESTCACHE_SIZE` in MB based on available RAM.
 fn testcache_size_mb() -> Option<u64> {
-    let contents = fs::read_to_string("/proc/meminfo").ok()?;
-    let free_mb = contents
-        .lines()
-        .find(|l| l.starts_with("MemAvailable:"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|kb| kb / 1024)?;
+    let free_mb = mem_available_mb()?;
 
     // AFL++ docs recommend 50–500 MB. Thresholds are conservative since
     // multiple runners share the same machine.
@@ -502,10 +525,14 @@ fn build_runner_shell_cmd(
     let (strategy_flags, strategy_envs) =
         runner_strategy(id, config.runners, testcache_mb, has_custom_mutator);
 
-    // Env precedence: strategy → IR mutator → nyx_log → user afl_env (last wins).
+    // Env precedence: strategy → IR mutator → AFL_PATH → nyx_log → user afl_env
+    // (last wins).
     let mut envs = strategy_envs;
     for (k, v) in ir_mutator_envs(config) {
         envs.push((k.to_string(), v));
+    }
+    if let Some(afl_path) = config.afl_path() {
+        envs.push(("AFL_PATH".to_string(), afl_path.display().to_string()));
     }
     // Per runner, since each afl-fuzz truncates the file it is given.
     if config.nyx_log {
@@ -564,14 +591,28 @@ fn ir_mutator_envs(config: &CampaignConfig) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Builds the smite-ir-mutator shared library in release mode.
-fn build_ir_mutator(smite_dir: &Path) -> bool {
-    log::info!("building IR mutator library");
-    let status = match Command::new("cargo")
-        .args(["build", "--release", "-p", "smite-ir-mutator"])
-        .current_dir(smite_dir)
-        .status()
-    {
+/// Builds the host-side libraries the runners load: the IR custom mutator for
+/// IR scenarios, and the bedrock `libnyx.so` for bedrock campaigns.
+fn build_host_libraries(config: &CampaignConfig) -> bool {
+    let mut packages = Vec::new();
+    if config.scenario.starts_with("ir") {
+        packages.push("smite-ir-mutator");
+    }
+    if config.bedrock.is_some() {
+        packages.push("smite-bedrock-libnyx");
+    }
+    if packages.is_empty() {
+        return true;
+    }
+
+    log::info!("building {}", packages.join(", "));
+    let mut cmd = Command::new("cargo");
+    cmd.args(["build", "--release"])
+        .current_dir(&config.smite_dir);
+    for package in &packages {
+        cmd.args(["-p", package]);
+    }
+    let status = match cmd.status() {
         Ok(status) => status,
         Err(e) => {
             log::error!("failed to run cargo build: {e}");
@@ -580,11 +621,34 @@ fn build_ir_mutator(smite_dir: &Path) -> bool {
     };
 
     if !status.success() {
-        log::error!("cargo build for smite-ir-mutator failed with {status}");
+        log::error!(
+            "cargo build of {} failed with {status}",
+            packages.join(", ")
+        );
         return false;
     }
 
     true
+}
+
+/// Rejects a bedrock campaign whose guests can't all fit in `available_mb`:
+/// bedrock allocates each runner's guest memory in full at boot, so too many
+/// runners would exhaust host memory mid-launch rather than fail cleanly.
+fn check_bedrock_memory(config: &CampaignConfig, available_mb: Option<u64>) -> Result<(), String> {
+    let (Some(bedrock), Some(available_mb)) = (&config.bedrock, available_mb) else {
+        return Ok(());
+    };
+    let per_runner = u64::from(bedrock.guest_memory_mb(config.target));
+    let needed = per_runner * u64::from(config.runners);
+    if needed > available_mb {
+        return Err(format!(
+            "{} runners need {needed} MB of guest memory ({per_runner} MB each, \
+             allocated up front by bedrock) but only {available_mb} MB is available; \
+             lower runners or bedrock.memory_mb",
+            config.runners
+        ));
+    }
+    Ok(())
 }
 
 /// Returns the smite repository git hash, or `None` if not a git repo.
@@ -1068,6 +1132,66 @@ sharedir = "{}"
         let dir = tempfile::tempdir().unwrap();
         let config = sample_config(dir.path());
         assert_eq!(ir_mutator_envs(&config), []);
+    }
+
+    fn with_bedrock(mut config: CampaignConfig, memory_mb: Option<u32>) -> CampaignConfig {
+        config.bedrock = Some(crate::config::BedrockConfig {
+            vmlinux: PathBuf::from("/boot/vmlinux"),
+            memory_mb,
+        });
+        config
+    }
+
+    #[test]
+    fn build_runner_shell_cmd_points_bedrock_runners_at_smites_libnyx() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_dir = dir.path().join("seeds");
+        let nyx = sample_config(dir.path());
+        assert!(!build_runner_shell_cmd(&nyx, 0, &seed_dir, None).contains("AFL_PATH"));
+
+        let bedrock = with_bedrock(sample_config(dir.path()), None);
+        let cmd = build_runner_shell_cmd(&bedrock, 0, &seed_dir, None);
+        let release = dir.path().join("target/release");
+        assert!(cmd.contains(&format!("AFL_PATH='{}'", release.display())));
+        assert!(
+            cmd.contains(" -Y "),
+            "bedrock runners still use Nyx parallel mode"
+        );
+    }
+
+    #[test]
+    fn build_runner_shell_cmd_afl_env_overrides_afl_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = with_bedrock(sample_config(dir.path()), None);
+        config
+            .afl_env
+            .insert("AFL_PATH".to_string(), "/opt/libnyx".to_string());
+
+        let cmd = build_runner_shell_cmd(&config, 0, &dir.path().join("seeds"), None);
+        let default_pos = cmd.find("AFL_PATH='").unwrap();
+        let user_pos = cmd.find("AFL_PATH='/opt/libnyx'").unwrap();
+        assert!(user_pos > default_pos);
+    }
+
+    #[test]
+    fn check_bedrock_memory_rejects_runners_that_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        // sample_config: 8 runners of lnd, 4096 MB each by default.
+        let config = with_bedrock(sample_config(dir.path()), None);
+        assert!(check_bedrock_memory(&config, Some(8 * 4096)).is_ok());
+        let err = check_bedrock_memory(&config, Some(8 * 4096 - 1)).unwrap_err();
+        assert!(err.contains("32768 MB"), "{err}");
+
+        let smaller = with_bedrock(sample_config(dir.path()), Some(1024));
+        assert!(check_bedrock_memory(&smaller, Some(8 * 1024)).is_ok());
+    }
+
+    #[test]
+    fn check_bedrock_memory_ignores_nyx_and_unknown_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_bedrock_memory(&sample_config(dir.path()), Some(0)).is_ok());
+        let bedrock = with_bedrock(sample_config(dir.path()), None);
+        assert!(check_bedrock_memory(&bedrock, None).is_ok());
     }
 
     fn sample_config(dir: &Path) -> CampaignConfig {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::CampaignConfig;
+use crate::config::{BedrockConfig, CampaignConfig};
 
 /// Returns the current Unix timestamp in seconds.
 pub fn epoch_secs() -> u64 {
@@ -85,6 +85,51 @@ pub fn setup_nyx(config: &CampaignConfig, image: &str) -> bool {
 
     log::info!("Nyx sharedir ready at {}", config.sharedir.display());
     true
+}
+
+/// Runs `scripts/setup-bedrock.sh` to prepare the bedrock sharedir.
+pub fn setup_bedrock(config: &CampaignConfig, bedrock: &BedrockConfig, image: &str) -> bool {
+    let script = config.smite_dir.join("scripts").join("setup-bedrock.sh");
+    if !script.exists() {
+        log::error!("setup-bedrock.sh not found: {}", script.display());
+        return false;
+    }
+
+    let status = match Command::new(&script)
+        .arg(&config.sharedir)
+        .arg(image)
+        .arg(&bedrock.vmlinux)
+        .env(
+            "BEDROCK_MEM_MB",
+            bedrock.guest_memory_mb(config.target).to_string(),
+        )
+        .status()
+    {
+        Ok(status) => status,
+        Err(e) => {
+            log::error!("failed to run setup-bedrock.sh: {e}");
+            return false;
+        }
+    };
+
+    if !status.success() {
+        log::error!("setup-bedrock.sh failed with {status}");
+        return false;
+    }
+
+    log::info!("bedrock sharedir ready at {}", config.sharedir.display());
+    true
+}
+
+/// Returns `MemAvailable` from `/proc/meminfo` in MB.
+pub fn mem_available_mb() -> Option<u64> {
+    let contents = fs::read_to_string("/proc/meminfo").ok()?;
+    contents
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|kb| kb / 1024)
 }
 
 /// Pins the calling thread, and every process it later spawns, to `cpu`.
