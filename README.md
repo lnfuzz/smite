@@ -80,9 +80,23 @@ smitebot print-ir <input>
 Uses the [Nyx hypervisor](https://nyx-fuzz.com/) for fast snapshot-based fuzzing.
 AFL++ manages the fuzzing loop and coverage feedback. This is the mode `smitebot start` runs.
 
+### Bedrock Mode (experimental)
+
+Runs scenarios under [bedrock](https://github.com/oss-garage/bedrock), a deterministic hypervisor that forks a copy-on-write VM from the snapshot for every input, so a run always behaves the same.
+It needs a bare-metal Intel host with `bedrock.ko` loaded and bedrock's patched guest `vmlinux`.
+There is no fuzzer for it yet: `smite-bedrock` replays inputs, checks that repeated runs agree, and reports execs/s.
+
+```bash
+smitebot build --target ldk --scenario ir
+./scripts/setup-bedrock.sh smite-ldk-ir /tmp/smite-ldk-ir.cpio.gz
+cargo run --release -p smite-bedrock -- \
+    --vmlinux <bedrock>/result-guest-kernel/vmlinux --initramfs /tmp/smite-ldk-ir.cpio.gz \
+    --repeat 3 /tmp/smite-out/0/queue
+```
+
 ### Local Mode
 
-This mode runs without Nyx and is used to reproduce and debug crashes.
+This mode runs without a hypervisor and is used to reproduce and debug crashes.
 
 #### Reproducing Crashes
 
@@ -117,6 +131,8 @@ smitebot/           # Automation CLI for fuzzing campaign orchestration
 smite-ir/           # IR types, generators, and mutators for structured fuzzing programs
 smite-ir-mutator/   # AFL++ custom mutator cdylib for IR programs
 smite-nyx-sys/      # Nyx FFI bindings
+smite-bedrock-sys/  # Bedrock guest agent and init
+smite-bedrock/      # Boots a workload image under bedrock and replays inputs
 smite-scenarios/    # Scenario implementations and target binaries
 workloads/
   lnd/              # LND fuzzing workload (Dockerfile, init script)
@@ -125,6 +141,8 @@ workloads/
   eclair/           # Eclair fuzzing workload (Dockerfile, init script, instrumentation agent)
 scripts/
   setup-nyx.sh              # Helper to create Nyx sharedirs
+  setup-bedrock.sh          # Pack a workload image into a bedrock initramfs
+  tar2cpio.py               # Convert a tar stream to an initramfs cpio, keeping hard links
   enable-vmware-backdoor.sh # Enable KVM VMware backdoor for Nyx
   coverage-report.sh        # Generate a coverage report for any scenario
   symbolize-crash.sh        # Symbolize CLN crash report stack traces

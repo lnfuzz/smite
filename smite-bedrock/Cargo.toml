@@ -1,0 +1,15 @@
+[package]
+name = "smite-bedrock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs smite scenarios in bedrock VMs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bedrock-lab = { git = "https://github.com/oss-garage/bedrock", rev = "5c35a2c0a724847d9753a17279c7d1e099c96725" }
+bedrock-vm = { git = "https://github.com/oss-garage/bedrock", rev = "5c35a2c0a724847d9753a17279c7d1e099c96725" }
+clap = { version = "4.6", features = ["derive"] }
+thiserror.workspace = true
