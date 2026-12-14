@@ -84,13 +84,29 @@ AFL++ manages the fuzzing loop and coverage feedback. This is the mode `smitebot
 
 Runs scenarios under [bedrock](https://github.com/oss-garage/bedrock), a deterministic hypervisor that forks a copy-on-write VM from the snapshot for every input, so a run always behaves the same.
 It needs a bare-metal Intel host with `bedrock.ko` loaded and bedrock's patched guest `vmlinux`.
-There is no fuzzer for it yet: `smite-bedrock` replays inputs, checks that repeated runs agree, and reports execs/s.
 
 ```bash
 smitebot build --target ldk --scenario ir
 ./scripts/setup-bedrock.sh /tmp/smite-ldk-bedrock smite-ldk-ir <bedrock>/result-guest-kernel/vmlinux
-cargo run --release -p smite-bedrock -- --repeat 3 /tmp/smite-ldk-bedrock /tmp/smite-out/0/queue
+cargo build --release -p smite-bedrock -p smite-bedrock-libnyx -p smite-ir-mutator
 ```
+
+`smite-bedrock` replays inputs, checks that repeated runs agree, and reports execs/s:
+
+```bash
+./target/release/smite-bedrock --repeat 3 /tmp/smite-ldk-bedrock /tmp/smite-out/0/queue
+```
+
+`smite-bedrock-libnyx` builds a `libnyx.so` that runs the sharedir under bedrock, so AFL++'s Nyx mode fuzzes it unchanged once `AFL_PATH` points at it:
+
+```bash
+AFL_PATH=$PWD/target/release \
+AFL_CUSTOM_MUTATOR_LIBRARY=$PWD/target/release/libsmite_ir_mutator.so \
+AFL_CUSTOM_MUTATOR_ONLY=1 AFL_FRAMESHIFT_DISABLE=1 \
+    afl-fuzz -X -t 2000 -i <seeds> -o /tmp/smite-out -- /tmp/smite-ldk-bedrock
+```
+
+`-t` is guest virtual time. `smitebot start` still prepares a Nyx sharedir, so run `afl-fuzz` directly for now.
 
 ### Local Mode
 
@@ -131,6 +147,7 @@ smite-ir-mutator/   # AFL++ custom mutator cdylib for IR programs
 smite-nyx-sys/      # Nyx FFI bindings
 smite-bedrock-sys/  # Bedrock guest agent and init
 smite-bedrock/      # Boots a workload image under bedrock and replays inputs
+smite-bedrock-libnyx/ # libnyx.so for AFL++'s Nyx mode, backed by bedrock
 smite-scenarios/    # Scenario implementations and target binaries
 workloads/
   lnd/              # LND fuzzing workload (Dockerfile, init script)

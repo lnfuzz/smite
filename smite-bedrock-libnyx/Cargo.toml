@@ -1,0 +1,19 @@
+[package]
+name = "smite-bedrock-libnyx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A libnyx.so for AFL++'s Nyx mode, backed by bedrock"
+
+[lib]
+name = "nyx"
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+smite-bedrock = { path = "../smite-bedrock" }
+
+[dev-dependencies]
+tempfile = "3"

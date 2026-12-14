@@ -7,6 +7,7 @@ members = [
   "smite-ir-mutator",
   "smite-nyx-sys",
   "smite-bedrock",
+  "smite-bedrock-libnyx",
   "smite-bedrock-sys",
   "smite-scenarios",
 ]
