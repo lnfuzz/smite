@@ -1,9 +1,14 @@
 //! Mocks and fixtures shared by the executor tests.
 
 use crate::executor::*;
+use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::{Amount, Transaction};
-use smite::bolt::{AcceptChannelTlvs, ChannelTypeVariant, FromMessage, REGTEST_CHAIN_HASH};
+use smite::bolt::{
+    AcceptChannelTlvs, ChannelTypeVariant, FromMessage, REGTEST_CHAIN_HASH, UpdateFailHtlcTlvs,
+    UpdateFulfillHtlcTlvs,
+};
+use smite::channel_tx::ChannelCommitments;
 use smite::onion::{OnionPacket, Peeled, peel};
 use std::collections::VecDeque;
 use std::str::FromStr;
@@ -498,6 +503,17 @@ impl SampleUpdateAddHtlc {
         }
     }
 
+    /// The HTLC this message adds, offered by the channel opener.
+    pub fn htlc(&self) -> Htlc {
+        Htlc {
+            id: self.id,
+            offerer: Side::Opener,
+            amount_msat: self.amount_msat,
+            cltv_expiry: self.cltv_expiry,
+            payment_hash: self.payment_hash,
+        }
+    }
+
     /// The payload the target must find as the final hop of the onion.
     pub fn final_hop_payload(&self) -> HopPayload {
         HopPayload::receive(
@@ -527,16 +543,29 @@ pub fn peel_as_target(add: &UpdateAddHtlc) -> (HopPayload, SharedSecret) {
     )
 }
 
+/// The preimage of [`sample_update_add_htlc`]'s `payment_hash`.
+const SAMPLE_PAYMENT_PREIMAGE: [u8; 32] = [0x44; 32];
+
 /// The `update_add_htlc` the HTLC tests send: the first HTLC of the channel,
-/// expiring 144 blocks after the context's block height.
+/// paying [`SAMPLE_PAYMENT_PREIMAGE`]'s hash and expiring 144 blocks after the
+/// context's block height.
 pub fn sample_update_add_htlc() -> SampleUpdateAddHtlc {
     SampleUpdateAddHtlc {
         id: 0,
         amount_msat: 50_000_000,
-        payment_hash: [0x11; 32],
+        payment_hash: sha256::Hash::hash(&SAMPLE_PAYMENT_PREIMAGE).to_byte_array(),
         cltv_expiry: sample_context().block_height + 144,
         session_key: [0x33; 32],
         payment_secret: [0x22; 32],
+    }
+}
+
+/// A [`sample_update_add_htlc`] whose amount equals the target's dust limit,
+/// so it is trimmed from the target's commitment.
+pub fn dust_update_add_htlc() -> SampleUpdateAddHtlc {
+    SampleUpdateAddHtlc {
+        amount_msat: funded_accept_channel().dust_limit_satoshis * 1000,
+        ..sample_update_add_htlc()
     }
 }
 
@@ -616,12 +645,129 @@ pub fn channel_ready_reply(second_per_commitment_point: PublicKey) -> Message {
     })
 }
 
+/// The target's `revoke_and_ack` for the funding flow's channel, revealing
+/// `per_commitment_secret` of the commitment it revokes.
+pub fn revoke_and_ack_reply(
+    per_commitment_secret: SecretKey,
+    next_per_commitment_point: PublicKey,
+) -> Message {
+    Message::RevokeAndAck(RevokeAndAck {
+        channel_id: funding_channel_id(),
+        per_commitment_secret: per_commitment_secret.secret_bytes(),
+        next_per_commitment_point,
+    })
+}
+
+/// The target's `commitment_signed` for the funding flow's channel, signing
+/// with [`acceptor_funding_sk`] the holder's commitment as `update` moves it on
+/// from its initial state.
+fn commitment_signed_reply(update: impl FnOnce(&mut ChannelCommitments)) -> Message {
+    let (config, mut commitments) = ChannelConfig::from_negotiation(
+        &funded_open_channel().message,
+        &funded_accept_channel(),
+        funding_outpoint(),
+    )
+    .expect("valid initial commitments");
+    update(&mut commitments);
+
+    let acceptor = HolderIdentity {
+        side: Side::Acceptor,
+        funding_privkey: acceptor_funding_sk(),
+        htlc_basepoint_privkey: acceptor_funding_sk(),
+    };
+    let (signature, htlc_signatures) = config.sign_counterparty_commitment(&commitments, &acceptor);
+
+    Message::CommitmentSigned(CommitmentSigned {
+        channel_id: funding_channel_id(),
+        signature,
+        htlc_signatures,
+        tlvs: CommitmentSignedTlvs {
+            funding_txid: Some(funding_outpoint().txid),
+        },
+    })
+}
+
+/// The target's `commitment_signed` adding [`sample_update_add_htlc`] to the
+/// holder's commitment 1, on the point `send_channel_ready` reveals.
+pub fn add_htlc_commitment_signed_reply() -> Message {
+    commitment_signed_reply(|commitments| {
+        commitments
+            .add_htlc(Side::Opener, sample_update_add_htlc().htlc())
+            .expect("HTLC within the opener's balance");
+        commitments.advance_commitment_number(Side::Opener);
+        commitments.update_per_commitment_point(Side::Opener, sample_pubkey(11));
+    })
+}
+
+/// The target's `commitment_signed` fulfilling [`sample_update_add_htlc`] on
+/// the holder's commitment 2.
+pub fn fulfill_htlc_commitment_signed_reply() -> Message {
+    commitment_signed_reply(|commitments| {
+        let htlc = sample_update_add_htlc().htlc();
+        commitments
+            .add_htlc(Side::Opener, htlc)
+            .expect("HTLC within the opener's balance");
+        commitments
+            .fulfill_htlc(Side::Opener, htlc.id, htlc.offerer)
+            .expect("HTLC in flight");
+        commitments.advance_commitment_number(Side::Opener);
+        commitments.advance_commitment_number(Side::Opener);
+        commitments.update_per_commitment_point(Side::Opener, sample_pubkey(12));
+    })
+}
+
+/// The target's `update_fulfill_htlc` for the HTLC the holder offered on the
+/// funding flow's channel, revealing [`SAMPLE_PAYMENT_PREIMAGE`].
+pub fn update_fulfill_htlc_reply() -> Message {
+    Message::UpdateFulfillHtlc(UpdateFulfillHtlc {
+        channel_id: funding_channel_id(),
+        id: 0,
+        payment_preimage: SAMPLE_PAYMENT_PREIMAGE,
+        tlvs: UpdateFulfillHtlcTlvs::default(),
+    })
+}
+
+/// The target's `update_fail_htlc` for the HTLC the holder offered on the
+/// funding flow's channel.
+pub fn update_fail_htlc_reply() -> Message {
+    Message::UpdateFailHtlc(UpdateFailHtlc {
+        channel_id: funding_channel_id(),
+        id: 0,
+        reason: vec![0x55; 32],
+        tlvs: UpdateFailHtlcTlvs::default(),
+    })
+}
+
+/// The target's `update_fail_malformed_htlc` for the HTLC the holder offered on
+/// the funding flow's channel.
+pub fn update_fail_malformed_htlc_reply() -> Message {
+    Message::UpdateFailMalformedHtlc(UpdateFailMalformedHtlc {
+        channel_id: funding_channel_id(),
+        id: 0,
+        sha256_of_onion: sha256::Hash::from_byte_array([0x66; 32]),
+        // BADONION | PERM | 5, `invalid_onion_hmac`.
+        failure_code: 0xc005,
+    })
+}
+
 /// A fixture with the target's `accept_channel` and `funding_signed` for the
 /// funding flow queued.
 pub fn recv_funding_signed_fixture() -> Fixture {
     Fixture::new()
         .queue(&Message::AcceptChannel(funded_accept_channel()))
         .queue(&funding_signed_reply())
+}
+
+/// A fixture with the target's `accept_channel` and `funding_signed` for
+/// [`unpushed_open_channel`] queued.
+pub fn recv_unpushed_funding_signed_fixture() -> Fixture {
+    Fixture::new()
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&Message::FundingSigned(funding_signed_for(
+            &unpushed_open_channel().message,
+            &funded_accept_channel(),
+            funding_outpoint(),
+        )))
 }
 
 /// A [`recv_funding_signed_fixture`] with the target's `channel_ready` queued
@@ -633,6 +779,27 @@ pub fn recv_channel_ready_fixture() -> (Fixture, PublicKey) {
     (fx, target_pcp)
 }
 
+/// A [`recv_channel_ready_fixture`] with the target's `revoke_and_ack` and
+/// `commitment_signed` responses to our `commitment_signed` adding
+/// [`sample_update_add_htlc`].
+pub fn recv_add_htlc_commitment_reply_fixture() -> Fixture {
+    let (fx, _) = recv_channel_ready_fixture();
+    fx.queue(&revoke_and_ack_reply(
+        sample_secret_key(10),
+        sample_pubkey(8),
+    ))
+    .queue(&add_htlc_commitment_signed_reply())
+}
+
+/// A [`recv_add_htlc_commitment_reply_fixture`] with the target's
+/// `update_fulfill_htlc` for [`sample_update_add_htlc`] and the
+/// `commitment_signed` committing it queued too.
+pub fn recv_fulfill_htlc_fixture() -> Fixture {
+    recv_add_htlc_commitment_reply_fixture()
+        .queue(&update_fulfill_htlc_reply())
+        .queue(&fulfill_htlc_commitment_signed_reply())
+}
+
 /// The `open_channel` of the funding flow, with all six pubkeys derived from
 /// [`opener_funding_sk`].
 pub fn funded_open_channel() -> SampleOpenChannel {
@@ -641,6 +808,16 @@ pub fn funded_open_channel() -> SampleOpenChannel {
     oc.message.push_msat = 3_000_000_000;
     oc.message.feerate_per_kw = 15_000;
     oc.message.tlvs.channel_type = Some(ChannelTypeVariant::StaticRemoteKey.encode());
+
+    oc
+}
+
+/// A [`funded_open_channel`] that pushes nothing, so the target's commitment
+/// has no `to_local` output. It funds the same transaction, so the channel id
+/// is unchanged.
+pub fn unpushed_open_channel() -> SampleOpenChannel {
+    let mut oc = funded_open_channel();
+    oc.message.push_msat = 0;
 
     oc
 }

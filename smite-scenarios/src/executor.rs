@@ -9,13 +9,16 @@ use bitcoin::{OutPoint, ScriptBuf, Txid};
 use smite::bitcoin::{BitcoinCli, TxBlockPosition, Utxo};
 use smite::bolt::{
     AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
-    ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated, FundingSigned, Message,
-    MessageType, NodeAnnouncement, OpenChannel, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong,
-    ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
+    ChannelReadyTlvs, ChannelUpdate, CommitmentSigned, CommitmentSignedTlvs, Features, FromMessage,
+    FundingCreated, FundingSigned, Message, MessageType, NodeAnnouncement, OpenChannel,
+    OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong, RevokeAndAck, ShortChannelId, Shutdown,
+    TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFailHtlc, UpdateFailMalformedHtlc,
+    UpdateFulfillHtlc,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
-    ChannelConfig, FundingTransaction, HolderIdentity, Htlc, Side, build_funding_transaction,
+    ChannelConfig, CommitmentError, FundingTransaction, HolderIdentity, Htlc, Side,
+    build_funding_transaction,
 };
 use smite::invoice::Invoice;
 use smite::noise::{ConnectionError, NoiseConnection};
@@ -50,9 +53,6 @@ use std::time::Duration;
 /// Thus a timeout of 1s provides more than a 2x buffer over the slowest
 /// observed response times.
 ///
-/// TODO: Once HTLC/commitment operations are supported, measure response times
-/// for commitment operations and increase timeout if needed.
-///
 /// TODO: Investigate optimizations to the Eclair workload and remeasure
 /// response times to see if timeout can be decreased further.
 pub const RECV_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -65,6 +65,16 @@ pub const RECV_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// FIXME: CLN polls every 30s, so this timeout is not enough for CLN. Look into
 /// reconfiguring or patching CLN to poll more frequently.
 pub const RECV_CHANNEL_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The timeout used when receiving the target's commitment updates,
+/// `commitment_signed` and `revoke_and_ack`.
+///
+/// Longer than [`RECV_IDLE_TIMEOUT`] because a target may hold an HTLC behind a
+/// processing delay before resolving it.
+///
+/// TODO: Measure response times for commitment operations and decrease timeout
+/// if possible.
+pub const RECV_COMMITMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Abstraction over bitcoin-cli operations, allowing mock implementations in tests.
 pub trait BitcoinRpc {
@@ -235,6 +245,11 @@ pub enum ExecuteError {
     #[error("funding: {0}")]
     InsufficientFunds(#[from] smite::channel_tx::InsufficientFunds),
 
+    /// Failed to build a commitment, e.g. a queued update cannot be applied or
+    /// a needed per-commitment point is unknown.
+    #[error("commitment: {0}")]
+    Commitment(#[from] CommitmentError),
+
     /// The target broke a protocol invariant. Surfaced to the scenario as a
     /// failure; see [`Violation`] for the full catalog of target-bug findings.
     #[error(transparent)]
@@ -326,6 +341,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     /// - the target sends an unexpected message type
     /// - wallet funds are insufficient to perform a channel operation
     /// - the initial commitment transaction cannot be constructed
+    /// - a commitment cannot be built
     /// - the target commits a [`Violation`]
     ///
     /// # Panics
@@ -520,6 +536,39 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     None
                 }
 
+                Operation::SendCommitmentSigned => {
+                    // Advance the counterparty's commitment first, so the drain
+                    // can judge whether signing it needs its per-commitment
+                    // point.
+                    let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                    advance_counterparty_commitment(&mut self.channel_states, channel_id)?;
+                    self.drain_until_counterparty_per_commitment_point(channel_id, start)?;
+                    let cs = build_commitment_signed(channel_id, &mut self.channel_states);
+                    let encoded = Message::CommitmentSigned(cs).encode();
+                    self.send(&encoded, start)?;
+                    None
+                }
+
+                Operation::SendRevokeAndAck => {
+                    // If the target owes a `commitment_signed`, receive it first,
+                    // so our revocation follows it.
+                    let channel_id = resolve_channel_id(&variables, instr.inputs[0]);
+                    let per_commitment_secret = resolve_private_key(&variables, instr.inputs[1]);
+                    let next_per_commitment_point = resolve_pubkey(&variables, instr.inputs[2]);
+                    self.drain_until_counterparty_commitment_signed(channel_id, start)?;
+                    let ra = build_revoke_and_ack(
+                        channel_id,
+                        per_commitment_secret,
+                        next_per_commitment_point,
+                        &mut self.channel_states,
+                        &mut self.revealed_pubkeys,
+                        variables.len(),
+                    );
+                    let encoded = Message::RevokeAndAck(ra).encode();
+                    self.send(&encoded, start)?;
+                    None
+                }
+
                 Operation::SendShutdown => {
                     let sd = build_shutdown(&variables, &instr.inputs);
                     let encoded = Message::Shutdown(sd).encode();
@@ -692,6 +741,78 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
         }
     }
 
+    /// Receives until the per-commitment point of the counterparty's current
+    /// commitment on `channel_id` is known, if signing that commitment needs it.
+    ///
+    /// The counterparty reveals its point for commitment 1 in `channel_ready`,
+    /// and every later one in the `revoke_and_ack` revoking the commitment two
+    /// before it. Both are recorded by [`Self::handle_implicit`].
+    ///
+    /// Returns immediately when there is no point to wait for, as judged by
+    /// [`missing_counterparty_per_commitment_point`], and for an untracked
+    /// `channel_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommitmentError::PerCommitmentPointUnknown`] if the target
+    /// does not owe the `channel_ready` revealing the point, or any error from
+    /// [`Self::recv_bolt`], including a timeout if the counterparty does not
+    /// answer.
+    fn drain_until_counterparty_per_commitment_point(
+        &mut self,
+        channel_id: ChannelId,
+        start: std::time::Instant,
+    ) -> Result<(), ExecuteError> {
+        while let Some(commitment_number) = self
+            .channel_states
+            .get(&channel_id)
+            .and_then(missing_counterparty_per_commitment_point)
+        {
+            if commitment_number == 1 {
+                // Point 1 comes only in a `channel_ready`. If none is owed, the
+                // commitment cannot be signed.
+                if !is_channel_ready_expected_on(
+                    &self.channel_states[&channel_id],
+                    &mut self.bitcoin_cli,
+                ) {
+                    return Err(CommitmentError::PerCommitmentPointUnknown.into());
+                }
+                self.recv_bolt::<ChannelReady>(RECV_CHANNEL_READY_TIMEOUT, start)?;
+            } else {
+                self.recv_bolt::<RevokeAndAck>(RECV_COMMITMENT_TIMEOUT, start)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Receives until the counterparty no longer owes us a `commitment_signed`
+    /// on `channel_id`. Its updates and `commitment_signed` are recorded by
+    /// [`Self::handle_implicit`].
+    ///
+    /// Returns immediately when nothing is owed, as judged by
+    /// [`is_commitment_signed_owed`], and for an untracked `channel_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::recv_bolt`], including a timeout if the
+    /// counterparty does not answer.
+    fn drain_until_counterparty_commitment_signed(
+        &mut self,
+        channel_id: ChannelId,
+        start: std::time::Instant,
+    ) -> Result<(), ExecuteError> {
+        while self
+            .channel_states
+            .get(&channel_id)
+            .is_some_and(is_commitment_signed_owed)
+        {
+            self.recv_bolt::<CommitmentSigned>(RECV_COMMITMENT_TIMEOUT, start)?;
+        }
+
+        Ok(())
+    }
+
     /// Handles `msg` if it is one the executor processes implicitly: evaluates
     /// its oracle, then records it into the executor's tracking state. See each
     /// message's `record_*` function for the state it records. Returns `true`
@@ -699,6 +820,9 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// This currently includes:
     /// - `channel_ready`
+    /// - `update_fulfill_htlc`, `update_fail_htlc`, `update_fail_malformed_htlc`
+    /// - `commitment_signed`
+    /// - `revoke_and_ack`
     ///
     /// # Errors
     ///
@@ -733,6 +857,30 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     funding_scid,
                     cr,
                 );
+                Ok(true)
+            }
+            Message::UpdateFulfillHtlc(uf) => {
+                record_recv_update_fulfill_htlc(&mut self.channel_states, uf)?;
+                Ok(true)
+            }
+            Message::UpdateFailHtlc(uf) => {
+                record_recv_update_fail_htlc(&mut self.channel_states, uf)?;
+                Ok(true)
+            }
+            Message::UpdateFailMalformedHtlc(ufm) => {
+                record_recv_update_fail_malformed_htlc(&mut self.channel_states, ufm)?;
+                Ok(true)
+            }
+            Message::CommitmentSigned(cs) => {
+                record_recv_commitment_signed(&mut self.channel_states, cs)?;
+                Ok(true)
+            }
+            Message::RevokeAndAck(ra) => {
+                record_recv_revoke_and_ack(
+                    &mut self.channel_states,
+                    &mut self.revealed_pubkeys,
+                    ra,
+                )?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1059,10 +1207,9 @@ fn build_channel_ready(
     if let Some(state) = channel_states.get_mut(&channel_id)
         && state.holder_commitment_state().commitment_number == 0
     {
-        let next_point = state.next_holder_per_commitment_point_mut();
-        if next_point.is_none() {
-            *next_point = Some(second_per_commitment_point);
-        }
+        state
+            .holder_next_per_commitment_point
+            .get_or_insert(second_per_commitment_point);
     }
 
     // Record the sent `second_per_commitment_point` as ours, whether or not the
@@ -1133,6 +1280,122 @@ fn build_update_add_htlc(
         cltv_expiry,
         onion_routing_packet,
         tlvs: UpdateAddHtlcTlvs::default(),
+    }
+}
+
+/// Advances the counterparty's commitment on `channel_id` to its next
+/// commitment number, applying the updates queued for it.
+///
+/// Does nothing for an untracked `channel_id`.
+///
+/// # Errors
+///
+/// Returns [`ExecuteError::Commitment`] if a queued update cannot be applied.
+fn advance_counterparty_commitment(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    channel_id: ChannelId,
+) -> Result<(), ExecuteError> {
+    let Some(state) = channel_states.get_mut(&channel_id) else {
+        return Ok(());
+    };
+
+    let counterparty_side = state.holder.counterparty_side();
+    state.commit_updates(counterparty_side)?;
+    state
+        .commitments
+        .advance_commitment_number(counterparty_side);
+
+    Ok(())
+}
+
+/// Builds a `CommitmentSigned` for `channel_id`, signing the counterparty's
+/// current commitment, as advanced by [`advance_counterparty_commitment`],
+/// along with each of its non-dust HTLC outputs.
+///
+/// Moves the commitment onto its per-commitment point if known. If not, the
+/// commitment has no output derived from it, so the previous point stands in
+/// without affecting the signature.
+///
+/// If the channel is not tracked, there is no commitment to sign, so the
+/// message is built with an all-zero signature and one all-zero HTLC
+/// signature.
+fn build_commitment_signed(
+    channel_id: ChannelId,
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+) -> CommitmentSigned {
+    let Some(state) = channel_states.get_mut(&channel_id) else {
+        let zero_signature =
+            Signature::from_compact(&[0u8; 64]).expect("zero bytes parse as a signature");
+        return CommitmentSigned {
+            channel_id,
+            signature: zero_signature,
+            htlc_signatures: vec![zero_signature],
+            tlvs: CommitmentSignedTlvs::default(),
+        };
+    };
+
+    let counterparty_side = state.holder.counterparty_side();
+    let commitment_number = state.counterparty_commitment_state().commitment_number;
+    if let Some(&point) = state
+        .counterparty_per_commitment_points
+        .get(&commitment_number)
+    {
+        state
+            .commitments
+            .update_per_commitment_point(counterparty_side, point);
+    }
+
+    let (signature, htlc_signatures) = state
+        .config
+        .sign_counterparty_commitment(&state.commitments, &state.holder);
+
+    CommitmentSigned {
+        channel_id,
+        signature,
+        htlc_signatures,
+        tlvs: CommitmentSignedTlvs {
+            funding_txid: Some(state.config.funding_outpoint.txid),
+        },
+    }
+}
+
+/// Builds a `RevokeAndAck` for `channel_id`.
+///
+/// `instruction` is the index of the `SendRevokeAndAck` instruction, recorded
+/// as the origin of the `next_per_commitment_point` we reveal.
+fn build_revoke_and_ack(
+    channel_id: ChannelId,
+    per_commitment_secret: [u8; 32],
+    next_per_commitment_point: PublicKey,
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    instruction: usize,
+) -> RevokeAndAck {
+    // Revoke the holder's commitment updates and record the holder's next
+    // per-commitment point. We only do so when the channel is tracked and a
+    // received `commitment_signed` awaits our revocation: a target may ignore
+    // a `revoke_and_ack` it is not owed, so recording one would make us reject
+    // a valid received commitment signature as invalid.
+    if let Some(state) = channel_states.get_mut(&channel_id)
+        && state.holder_commitment_state().commitment_number > 0
+        && state.holder_next_per_commitment_point.is_none()
+    {
+        state.holder_next_per_commitment_point = Some(next_per_commitment_point);
+        let holder_side = state.holder.side;
+        state.revoke_updates(holder_side);
+    }
+
+    // Record the sent `next_per_commitment_point` as ours, whether or not the
+    // channel state above is updated. We may send a pubkey many times, but
+    // only its first origin is recorded.
+    revealed_pubkeys
+        .entry(next_per_commitment_point)
+        .or_insert(KeyOrigin::Ours { instruction });
+
+    RevokeAndAck {
+        channel_id,
+        per_commitment_secret,
+        next_per_commitment_point,
     }
 }
 
@@ -1377,26 +1640,85 @@ fn recv_non_ping(
     result
 }
 
-/// Returns `true` if the target owes us a `channel_ready` message.
-///
-/// A `channel_ready` is expected when a tracked channel has not yet received
-/// one, the advertised funding outpoint pays the negotiated funding output, the
-/// funding transaction was mined only after we sent `funding_created`, we have
-/// not sent a signature the peer is required to reject, and it has at least
-/// `minimum_depth` confirmations (as specified in the received
-/// `accept_channel`).
+/// Returns `true` if the target owes us a `channel_ready` message on any
+/// tracked channel, as judged by [`is_channel_ready_expected_on`].
 fn is_channel_ready_expected(
     channel_states: &HashMap<ChannelId, ChannelState>,
     bitcoin_cli: &mut impl BitcoinRpc,
 ) -> bool {
-    channel_states.values().any(|state| {
-        state.received_channel_ready_point.is_none()
-            && state.is_funding_outpoint_valid
-            && !state.was_funding_mined_prematurely
-            && !state.sent_invalid_signature
-            && bitcoin_cli.get_transaction_confirmations(state.config.funding_outpoint.txid)
-                >= state.config.minimum_depth
-    })
+    channel_states
+        .values()
+        .any(|state| is_channel_ready_expected_on(state, bitcoin_cli))
+}
+
+/// Returns `true` if the target owes us a `channel_ready` message on the
+/// channel in `state`.
+///
+/// A `channel_ready` is expected when the channel has not yet received one,
+/// the advertised funding outpoint pays the negotiated funding output, the
+/// funding transaction was mined only after we sent `funding_created`, we have
+/// not sent a signature the peer is required to reject, and it has at least
+/// `minimum_depth` confirmations (as specified in the received
+/// `accept_channel`).
+fn is_channel_ready_expected_on(state: &ChannelState, bitcoin_cli: &mut impl BitcoinRpc) -> bool {
+    !state.counterparty_per_commitment_points.contains_key(&1)
+        && state.is_funding_outpoint_valid
+        && !state.was_funding_mined_prematurely
+        && !state.sent_invalid_signature
+        && bitcoin_cli.get_transaction_confirmations(state.config.funding_outpoint.txid)
+            >= state.config.minimum_depth
+}
+
+/// Returns the counterparty's current commitment number if signing that
+/// commitment needs a per-commitment point it has not revealed yet.
+fn missing_counterparty_per_commitment_point(state: &ChannelState) -> Option<u64> {
+    let commitment = state.counterparty_commitment_state();
+    let commitment_number = commitment.commitment_number;
+    let is_point_known = state
+        .counterparty_per_commitment_points
+        .contains_key(&commitment_number);
+
+    (!is_point_known && state.config.needs_per_commitment_point(commitment))
+        .then_some(commitment_number)
+}
+
+/// Returns `true` if the counterparty owes us a `commitment_signed` on the
+/// channel in `state`.
+///
+/// A `commitment_signed` is owed once we have revealed the holder's next
+/// per-commitment point, which the counterparty needs to sign the holder's
+/// commitment, and either the counterparty has updates to mirror onto the
+/// holder's commitment or an HTLC we offered is irrevocably committed for it to
+/// resolve.
+fn is_commitment_signed_owed(state: &ChannelState) -> bool {
+    if state.holder_next_per_commitment_point.is_none() {
+        return false;
+    }
+    let holder_updates = state.holder_commitment_updates();
+    let counterparty_updates = state.counterparty_commitment_updates();
+
+    // The counterparty must mirror updates onto the holder's commitment if any
+    // are already queued for it, or if updates we sent are still awaiting its
+    // `revoke_and_ack`, which will queue them.
+    if !holder_updates.pending_commit.is_empty()
+        || counterparty_updates
+            .pending_revoke
+            .iter()
+            .flatten()
+            .any(|update| update.sender() == state.holder.side)
+    {
+        return true;
+    }
+
+    // Otherwise, with no commitment left for us to revoke, an HTLC we offered
+    // on the holder's commitment is irrevocably committed, so the counterparty
+    // must resolve it by fulfilling or failing it.
+    holder_updates.pending_revoke.is_empty()
+        && state
+            .holder_commitment_state()
+            .htlcs
+            .iter()
+            .any(|htlc| htlc.offerer == state.holder.side)
 }
 
 /// Records a sent `open_channel`, keyed by `temporary_channel_id`, so the
@@ -1493,8 +1815,9 @@ fn record_recv_funding_signed(
 }
 
 /// Records a received `channel_ready`'s `second_per_commitment_point` as the
-/// counterparty's next per-commitment point on the channel it identifies, and
-/// in `revealed_pubkeys` as a per-commitment point the target revealed.
+/// counterparty's per-commitment point on the channel it identifies, for
+/// commitment number 1, and in `revealed_pubkeys` as a per-commitment point the
+/// target revealed.
 ///
 /// # Panics
 ///
@@ -1521,14 +1844,13 @@ fn record_recv_channel_ready(
         revealed_scids.insert(real_scid, channel_ready.channel_id);
     }
 
-    // Only the first `channel_ready` sets these. `ChannelReadyOracle` checks
-    // resends against its point, and a resend's point is stale once the
-    // commitment state advances, so it must not overwrite the next point.
-    if state.received_channel_ready_point.is_none() {
-        state.received_channel_ready_point = Some(channel_ready.second_per_commitment_point);
-        *state.next_counterparty_per_commitment_point_mut() =
-            Some(channel_ready.second_per_commitment_point);
-    }
+    // Only the first `channel_ready` records its point, for commitment number 1.
+    // `ChannelReadyOracle` checks resends against it, so a resend must not
+    // overwrite it.
+    state
+        .counterparty_per_commitment_points
+        .entry(1)
+        .or_insert(channel_ready.second_per_commitment_point);
 
     // Record the `second_per_commitment_point` as a per-commitment point the
     // target revealed, for commitment number 1. It is unique, so record its
@@ -1540,6 +1862,231 @@ fn record_recv_channel_ready(
             commitment_number: 1,
         },
     );
+}
+
+/// Records a received `update_fulfill_htlc` on the channel it identifies,
+/// queuing the fulfillment of the HTLC the holder offered with its `id` for the
+/// holder's next commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidUpdateFulfillHtlc`] if no channel state exists
+/// for the message's `channel_id`.
+fn record_recv_update_fulfill_htlc(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    update_fulfill_htlc: &UpdateFulfillHtlc,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `UpdateFulfillHtlcOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&update_fulfill_htlc.channel_id) else {
+        return Err(Violation::InvalidUpdateFulfillHtlc(
+            update_fulfill_htlc.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend this
+    // update before its last `commitment_signed`. Once we can send one, do not
+    // queue it again if we already recorded it.
+    //
+    // TODO: Check in `UpdateFulfillHtlcOracle` that the HTLC is irrevocably
+    // committed and that `payment_preimage` matches its `payment_hash`.
+    let offerer = state.holder.side;
+    state.queue_update(CommitmentUpdate::FulfillHtlc {
+        id: update_fulfill_htlc.id,
+        offerer,
+    });
+
+    Ok(())
+}
+
+/// Records a received `update_fail_htlc` on the channel it identifies, queuing
+/// the failure of the HTLC the holder offered with its `id` for the holder's
+/// next commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidUpdateFailHtlc`] if no channel state exists for
+/// the message's `channel_id`.
+fn record_recv_update_fail_htlc(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    update_fail_htlc: &UpdateFailHtlc,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `UpdateFailHtlcOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&update_fail_htlc.channel_id) else {
+        return Err(Violation::InvalidUpdateFailHtlc(
+            update_fail_htlc.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend this
+    // update before its last `commitment_signed`. Once we can send one, do not
+    // queue it again if we already recorded it.
+    //
+    // TODO: Check in `UpdateFailHtlcOracle` that the HTLC is irrevocably
+    // committed.
+    let offerer = state.holder.side;
+    state.queue_update(CommitmentUpdate::FailHtlc {
+        id: update_fail_htlc.id,
+        offerer,
+    });
+
+    Ok(())
+}
+
+/// Records a received `update_fail_malformed_htlc` on the channel it
+/// identifies, queuing the failure of the HTLC the holder offered with its `id`
+/// for the holder's next commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidUpdateFailMalformedHtlc`] if no channel state
+/// exists for the message's `channel_id`.
+fn record_recv_update_fail_malformed_htlc(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    update_fail_malformed_htlc: &UpdateFailMalformedHtlc,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `UpdateFailMalformedHtlcOracle` once we have
+    // it.
+    let Some(state) = channel_states.get_mut(&update_fail_malformed_htlc.channel_id) else {
+        return Err(Violation::InvalidUpdateFailMalformedHtlc(
+            update_fail_malformed_htlc.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend this
+    // update before its last `commitment_signed`. Once we can send one, do not
+    // queue it again if we already recorded it.
+    //
+    // TODO: Check in `UpdateFailMalformedHtlcOracle` that the HTLC is
+    // irrevocably committed and that `failure_code` has the `BADONION` bit.
+    let offerer = state.holder.side;
+    state.queue_update(CommitmentUpdate::FailHtlc {
+        id: update_fail_malformed_htlc.id,
+        offerer,
+    });
+
+    Ok(())
+}
+
+/// Records a received `commitment_signed` on the channel it identifies,
+/// advancing the holder's commitment to its next commitment number with the
+/// updates queued for it applied, onto the holder's next per-commitment point,
+/// and checks that it signs that commitment.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidCommitmentSigned`] if no channel state exists
+/// for the message's `channel_id`, if the holder has not revealed the
+/// per-commitment point it signs, if an update it commits cannot be applied,
+/// or if its signatures are not valid for the holder's commitment.
+fn record_recv_commitment_signed(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    commitment_signed: &CommitmentSigned,
+) -> Result<(), Violation> {
+    // TODO: Move these checks into `CommitmentSignedOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&commitment_signed.channel_id) else {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend its last
+    // `commitment_signed`. Once we can send one, leave the state untouched if we
+    // already recorded the one it resends.
+    //
+    // The target can build the holder's next commitment only from the
+    // per-commitment point our `channel_ready` or `revoke_and_ack` revealed.
+    let Some(point) = state.holder_next_per_commitment_point.take() else {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            "received before the holder revealed the per-commitment point it signs".to_string(),
+        ));
+    };
+
+    // Our own updates here already applied to the target's commitment, so one
+    // that fails is the target's, e.g. resolving an HTLC not on ours.
+    let holder_side = state.holder.side;
+    if let Err(e) = state.commit_updates(holder_side) {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            format!("cannot apply the updates it commits: {e}"),
+        ));
+    }
+    state.commitments.advance_commitment_number(holder_side);
+    state
+        .commitments
+        .update_per_commitment_point(holder_side, point);
+
+    if !state.config.verify_counterparty_signatures(
+        &state.commitments,
+        &state.holder,
+        &commitment_signed.signature,
+        &commitment_signed.htlc_signatures,
+    ) {
+        return Err(Violation::InvalidCommitmentSigned(
+            commitment_signed.channel_id,
+            "signatures are not valid for the holder's commitment".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Records a received `revoke_and_ack`'s `next_per_commitment_point` as the
+/// counterparty's per-commitment point on the channel it identifies, for the
+/// commitment two after the one it revokes, and in `revealed_pubkeys` as a
+/// per-commitment point the target revealed. It also revokes the
+/// counterparty's commitment updates.
+///
+/// # Errors
+///
+/// Returns [`Violation::InvalidRevokeAndAck`] if no channel state exists for
+/// the message's `channel_id`.
+fn record_recv_revoke_and_ack(
+    channel_states: &mut HashMap<ChannelId, ChannelState>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    revoke_and_ack: &RevokeAndAck,
+) -> Result<(), Violation> {
+    // TODO: Move this check into `RevokeAndAckOracle` once we have it.
+    let Some(state) = channel_states.get_mut(&revoke_and_ack.channel_id) else {
+        return Err(Violation::InvalidRevokeAndAck(
+            revoke_and_ack.channel_id,
+            "unknown channel_id: no channel is tracked for it".to_string(),
+        ));
+    };
+
+    // TODO: A `channel_reestablish` we send may have the target resend its last
+    // `revoke_and_ack`. Once we can send one, leave the state untouched if we
+    // already recorded the one it resends.
+    //
+    // TODO: Check in `RevokeAndAckOracle` that `per_commitment_secret`
+    // generates the point recorded for the revoked commitment.
+    //
+    // The `revoke_and_ack` revokes the counterparty's oldest unrevoked
+    // commitment. The point for the commitment after it was already revealed,
+    // so this point is for the one after that. The next `revoke_and_ack`
+    // revokes the commitment after this one.
+    let commitment_number = state.counterparty_next_revocation_number + 2;
+    state.counterparty_next_revocation_number += 1;
+    state
+        .counterparty_per_commitment_points
+        .insert(commitment_number, revoke_and_ack.next_per_commitment_point);
+    state.revoke_updates(state.holder.counterparty_side());
+
+    // Record the `next_per_commitment_point` as a per-commitment point the
+    // target revealed. It is unique, so record its only origin.
+    revealed_pubkeys.insert(
+        revoke_and_ack.next_per_commitment_point,
+        KeyOrigin::TargetPcp {
+            channel: revoke_and_ack.channel_id,
+            commitment_number,
+        },
+    );
+
+    Ok(())
 }
 
 /// Extracts a field from a parsed `accept_channel` message.

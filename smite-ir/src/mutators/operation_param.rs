@@ -115,6 +115,8 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) {
         | Operation::SendOpenChannel
         | Operation::SendFundingCreated
         | Operation::SendUpdateAddHtlc
+        | Operation::SendCommitmentSigned
+        | Operation::SendRevokeAndAck
         | Operation::SendShutdown
         | Operation::RecvAcceptChannel
         | Operation::RecvFundingSigned

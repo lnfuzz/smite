@@ -91,7 +91,7 @@ fn assert_reaches_channel_ready<T: Target>() {
         executor
             .channel_states
             .values()
-            .any(|state| state.received_channel_ready_point.is_some()),
+            .any(|state| state.counterparty_per_commitment_points.contains_key(&1)),
         "target never sent channel_ready",
     );
 }

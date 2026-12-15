@@ -575,3 +575,96 @@ fn verify_rejects_invalid_htlc_signatures() {
         "HTLC signatures from the wrong key accepted"
     );
 }
+
+#[test]
+fn needs_per_commitment_point_for_nondust_htlc() {
+    let sample_key = pubkey("03b28f7c5a9d1e4f8c6a7b2d3e9f1048576a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e");
+    let legacy = Features::from_bits(&[Features::OPTION_STATIC_REMOTEKEY]);
+    let chan_config = sample_chan_config(10_000_000, legacy.clone());
+    let mut commitments = chan_config
+        .new_initial_commitments(0, 253, sample_key, sample_key)
+        .expect("valid commitment");
+    // Without a push the acceptor's commitment has no `to_local` output, so
+    // only its HTLC outputs need the per-commitment point. An HTLC offered by
+    // the opener is received on the acceptor's commitment, so it is trimmed
+    // below the acceptor's dust limit plus the HTLC-success tx fee.
+    let threshold_msat =
+        (chan_config.acceptor.dust_limit_satoshis + htlc_tx_fee_sat(253, &legacy, false)) * 1000;
+
+    // An HTLC one sat below the dust limit after the HTLC-success fee is trimmed
+    commitments
+        .add_htlc(
+            Side::Acceptor,
+            sample_htlc(0, Side::Opener, threshold_msat - 1000),
+        )
+        .expect("balance covers HTLC");
+    assert!(!chan_config.needs_per_commitment_point(commitments.state(Side::Acceptor)));
+
+    // An HTLC at the dust limit after the HTLC-success fee is an output
+    commitments
+        .add_htlc(Side::Acceptor, sample_htlc(1, Side::Opener, threshold_msat))
+        .expect("balance covers HTLC");
+    assert!(chan_config.needs_per_commitment_point(commitments.state(Side::Acceptor)));
+}
+
+#[test]
+fn needs_per_commitment_point_for_acceptor_to_local() {
+    let sample_key = pubkey("03b28f7c5a9d1e4f8c6a7b2d3e9f1048576a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e");
+    let mut chan_config = sample_chan_config(
+        10_000_000,
+        Features::from_bits(&[Features::OPTION_STATIC_REMOTEKEY]),
+    );
+    // A dust limit distinct from the opener's, so only the acceptor's own one
+    // is the trim threshold.
+    chan_config.acceptor.dust_limit_satoshis = 1_000;
+    // The acceptor pays no fee, so its `to_local` output is trimmed exactly
+    // below its dust limit.
+    let dust_limit_msat = chan_config.acceptor.dust_limit_satoshis * 1000;
+
+    // `to_local` one sat below the dust limit is trimmed
+    let commitments = chan_config
+        .new_initial_commitments(dust_limit_msat - 1000, 253, sample_key, sample_key)
+        .expect("valid commitment");
+    assert!(!chan_config.needs_per_commitment_point(commitments.state(Side::Acceptor)));
+
+    // `to_local` at the dust limit is an output
+    let commitments = chan_config
+        .new_initial_commitments(dust_limit_msat, 253, sample_key, sample_key)
+        .expect("valid commitment");
+    assert!(chan_config.needs_per_commitment_point(commitments.state(Side::Acceptor)));
+}
+
+#[test]
+fn needs_per_commitment_point_for_opener_to_local() {
+    let sample_key = pubkey("03b28f7c5a9d1e4f8c6a7b2d3e9f1048576a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e");
+    let legacy = Features::from_bits(&[Features::OPTION_STATIC_REMOTEKEY]);
+    let funding_satoshis = 10_000_000;
+    let chan_config = sample_chan_config(funding_satoshis, legacy.clone());
+    // The opener pays the fee, so its `to_local` output is trimmed below its
+    // dust limit plus the fee of a commitment with no HTLC outputs.
+    let threshold_sat =
+        chan_config.opener.dust_limit_satoshis + CommitmentCost::new(253, 0, &legacy).total_sat();
+    let push_msat_leaving = |opener_sat: u64| (funding_satoshis - opener_sat) * 1000;
+
+    // `to_local` one sat below the dust limit after the fee is trimmed
+    let commitments = chan_config
+        .new_initial_commitments(
+            push_msat_leaving(threshold_sat - 1),
+            253,
+            sample_key,
+            sample_key,
+        )
+        .expect("valid commitment");
+    assert!(!chan_config.needs_per_commitment_point(commitments.state(Side::Opener)));
+
+    // `to_local` at the dust limit after the fee is an output
+    let commitments = chan_config
+        .new_initial_commitments(
+            push_msat_leaving(threshold_sat),
+            253,
+            sample_key,
+            sample_key,
+        )
+        .expect("valid commitment");
+    assert!(chan_config.needs_per_commitment_point(commitments.state(Side::Opener)));
+}
