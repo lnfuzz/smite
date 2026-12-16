@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::utils;
 
 /// A parsed and validated smitebot campaign configuration.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignConfig {
     /// Workload target implementation to fuzz.
@@ -276,6 +276,24 @@ sharedir = "/tmp/smite-nyx"
         assert_eq!(config.sharedir, PathBuf::from("/tmp/smite-nyx"));
         assert!(config.image.is_none());
         assert!(config.tmux_session.is_none());
+    }
+
+    #[test]
+    fn serialize_round_trips_through_json() {
+        // `resume` persists the campaign config inside state.json and reads it
+        // back to rebuild the runner command, so the config must survive a JSON
+        // round trip through the derived Serialize/Deserialize.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), VALID_CONFIG);
+        let config = CampaignConfig::load(&path).unwrap();
+
+        let json = serde_json::to_string(&config).unwrap();
+        let loaded: CampaignConfig = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(loaded.target, Target::Lnd);
+        assert_eq!(loaded.scenario, "encrypted_bytes");
+        assert_eq!(loaded.runners, 8);
+        assert_eq!(loaded.output_dir, PathBuf::from("/tmp/smite-out"));
     }
 
     #[test]

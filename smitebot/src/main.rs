@@ -16,8 +16,8 @@ use clap::{Parser, Subcommand};
 use commands::{
     BenchExecArgs, BenchExecCommand, BuildArgs, BuildCommand, ConfigArgs, ConfigCommand,
     CorpusArgs, CorpusCommand, DoctorArgs, DoctorCommand, PrintIrArgs, PrintIrCommand,
-    ReproduceArgs, ReproduceCommand, StartArgs, StartCommand, StatusArgs, StatusCommand, StopArgs,
-    StopCommand,
+    ReproduceArgs, ReproduceCommand, ResumeArgs, ResumeCommand, StartArgs, StartCommand,
+    StatusArgs, StatusCommand, StopArgs, StopCommand,
 };
 use error::CliError;
 
@@ -44,6 +44,8 @@ enum Commands {
     PrintIr(PrintIrArgs),
     /// Replay a single input against a campaign's target in Docker.
     Reproduce(ReproduceArgs),
+    /// Resume a stopped campaign from its existing output directory.
+    Resume(ResumeArgs),
     /// Launch a fuzzing campaign.
     Start(StartArgs),
     /// Report the status of a campaign.
@@ -64,6 +66,7 @@ fn main() -> ExitCode {
         Commands::Doctor(args) => DoctorCommand::execute(&args),
         Commands::PrintIr(args) => PrintIrCommand::execute(&args),
         Commands::Reproduce(args) => ReproduceCommand::execute(&args),
+        Commands::Resume(args) => ResumeCommand::execute(&args),
         Commands::Start(args) => StartCommand::execute(&args),
         Commands::Status(args) => StatusCommand::execute(&args),
         Commands::Stop(args) => StopCommand::execute(&args),
