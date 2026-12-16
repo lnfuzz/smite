@@ -63,10 +63,6 @@ pub enum TargetError {
     #[error("failed to start: {0}")]
     StartFailed(String),
 
-    /// Target crashed.
-    #[error("target crashed")]
-    Crashed,
-
     /// I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

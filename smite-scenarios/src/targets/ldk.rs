@@ -14,6 +14,7 @@ use bitcoin::secp256k1;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
 use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, TEARDOWN_RPC_TIMEOUT, unix_rpc};
+use smite::violation::Violation;
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -274,10 +275,10 @@ impl Target for LdkTarget {
         &self.bitcoin_cli
     }
 
-    fn check_alive(&mut self) -> Result<(), TargetError> {
+    fn check_alive(&mut self) -> Result<(), Violation> {
         check_crash_log()?;
         if !self.ldk.is_running() {
-            return Err(TargetError::Crashed);
+            return Err(Violation::Crashed(None));
         }
         Ok(())
     }

@@ -69,9 +69,9 @@ impl<T: Target> Scenario for EncryptedBytesScenario<T> {
         }
 
         // Check if target is still alive
-        if let Err(e) = self.target.check_alive() {
-            log::debug!("[{:?}] check_alive: {e}", start.elapsed());
-            return ScenarioResult::Fail(Violation::Crashed.to_string());
+        if let Err(crash) = self.target.check_alive() {
+            log::debug!("[{:?}] check_alive: target crashed", start.elapsed());
+            return ScenarioResult::Fail(crash.to_string());
         }
 
         ScenarioResult::Ok

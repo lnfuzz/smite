@@ -14,31 +14,33 @@ pub use lnd::{LndConfig, LndRpc, LndTarget};
 use smite::bitcoin::BitcoinCli;
 use smite::rpc::RpcError;
 use smite::scenarios::TargetError;
+use smite::violation::Violation;
 
 use bitcoin::secp256k1;
 use std::net::SocketAddr;
 
-/// Path where the crash handler writes crash data in local (non-Nyx) mode.
+/// Path where the crash handler writes its report outside Nyx.
 const CRASH_LOG_PATH: &str = "/tmp/smite-crash.log";
 
-/// Checks if the crash handler was triggered in local mode.
+/// Checks whether the target's crash handler reported a crash.
 ///
-/// In Nyx mode, crashes are reported directly via hypercall and we never get to
-/// this point. In local mode, the crash handler writes crash data to a file.
+/// Under Nyx the crash handler reports through a hypercall, so we never get
+/// here. In local mode and under bedrock it writes its report to a file.
 ///
 /// # Errors
 ///
-/// Returns [`TargetError::Crashed`] if the crash log file exists.
-pub fn check_crash_log() -> Result<(), TargetError> {
+/// Returns [`Violation::Crashed`] with the report if the crash log exists.
+pub fn check_crash_log() -> Result<(), Violation> {
     let crash_log = std::path::Path::new(CRASH_LOG_PATH);
-    if crash_log.exists() {
-        if let Ok(msg) = std::fs::read_to_string(crash_log) {
-            log::error!("crash handler: {}", msg.trim());
-        }
-        let _ = std::fs::remove_file(crash_log);
-        return Err(TargetError::Crashed);
+    if !crash_log.exists() {
+        return Ok(());
     }
-    Ok(())
+    let report = std::fs::read_to_string(crash_log)
+        .ok()
+        .map(|report| report.trim().to_owned())
+        .filter(|report| !report.is_empty());
+    let _ = std::fs::remove_file(crash_log);
+    Err(Violation::Crashed(report))
 }
 
 /// Abstraction over target RPC operations for executing commands on a running
@@ -85,12 +87,13 @@ pub trait Target: Sized {
     /// `bitcoin-cli` wrapper for the regtest `bitcoind` instance.
     fn bitcoin_cli(&self) -> &BitcoinCli;
 
-    /// Check if target is still alive. Returns `Err(Crashed)` if dead.
+    /// Check if target is still alive.
     ///
     /// # Errors
     ///
-    /// Returns [`TargetError::Crashed`] if the target has crashed.
-    fn check_alive(&mut self) -> Result<(), TargetError>;
+    /// Returns [`Violation::Crashed`] if the target has crashed, with its crash
+    /// handler's report when it wrote one.
+    fn check_alive(&mut self) -> Result<(), Violation>;
 
     /// Known protocol violations for this target that should be suppressed.
     ///

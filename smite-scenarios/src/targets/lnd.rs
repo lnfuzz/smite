@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use smite::bitcoin::BitcoinCli;
 use smite::process::ManagedProcess;
 use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
+use smite::violation::Violation;
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
@@ -340,10 +341,10 @@ impl Target for LndTarget {
         &self.bitcoin_cli
     }
 
-    fn check_alive(&mut self) -> Result<(), TargetError> {
+    fn check_alive(&mut self) -> Result<(), Violation> {
         check_crash_log()?;
         if !self.lnd.is_running() {
-            return Err(TargetError::Crashed);
+            return Err(Violation::Crashed(None));
         }
         Ok(())
     }

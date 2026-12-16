@@ -14,9 +14,11 @@ use crate::invoice::InvoiceError;
 /// A detected misbehavior of the target under test.
 #[derive(Debug, thiserror::Error)]
 pub enum Violation {
-    /// The target process died during or after processing the input.
-    #[error("target crashed")]
-    Crashed,
+    /// The target process died during or after processing the input. Holds the
+    /// report its crash handler wrote, if any: under bedrock the failure message
+    /// is the only output of a test case.
+    #[error("target crashed{}", crash_report_suffix(.0.as_deref()))]
+    Crashed(Option<String>),
 
     /// The target stopped responding to the post-input ping-pong sync.
     #[error("target hung (ping timeout)")]
@@ -69,4 +71,22 @@ pub enum Violation {
     /// as judged by [`crate::invoice::Invoice::decode`].
     #[error("invalid invoice {0}: {1}")]
     InvalidInvoice(String, InvoiceError),
+}
+
+fn crash_report_suffix(report: Option<&str>) -> String {
+    report.map_or_else(String::new, |report| format!(": {report}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Violation;
+
+    #[test]
+    fn crashed_message_carries_the_report() {
+        assert_eq!(Violation::Crashed(None).to_string(), "target crashed");
+        assert_eq!(
+            Violation::Crashed(Some("abort\npanicked at src/lib.rs:1:1".into())).to_string(),
+            "target crashed: abort\npanicked at src/lib.rs:1:1"
+        );
+    }
 }
