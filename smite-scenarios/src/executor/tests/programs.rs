@@ -8,8 +8,9 @@
 //! purpose is to create malformed program.
 
 use super::harness::{
-    PointSource, SampleOpenChannel, SampleUpdateAddHtlc, TEMPORARY_CHANNEL_ID, acceptor_funding_sk,
-    funded_open_channel, opener_funding_sk, second_funded_open_channel,
+    OPEN_CHANNEL2_SECRETS, PointSource, SampleOpenChannel, SampleUpdateAddHtlc,
+    TEMPORARY_CHANNEL_ID, acceptor_funding_sk, funded_open_channel, opener_funding_sk,
+    second_funded_open_channel,
 };
 use crate::executor::*;
 use smite_ir::Instruction;
@@ -177,6 +178,107 @@ pub fn negotiate_channel(b: &mut ProgramBuilder, oc: &SampleOpenChannel) -> Nego
 pub fn negotiate_channel_program(oc: &SampleOpenChannel) -> Program {
     let mut b = ProgramBuilder::new();
     negotiate_channel(&mut b, oc);
+
+    b.build()
+}
+
+// -- open_channel2 --
+
+/// Emits the inputs of `oc`, then the `BuildOpenChannel2` consuming them,
+/// returning its result.
+///
+/// Derives the pubkeys from [`OPEN_CHANNEL2_SECRETS`], the
+/// `temporary_channel_id` from the revocation basepoint, and loads the chain
+/// hash from the program context, ignoring those fields in `oc`.
+pub fn build_open_channel2(b: &mut ProgramBuilder, oc: &OpenChannel2) -> usize {
+    let [
+        funding_pubkey,
+        revocation_basepoint,
+        payment_basepoint,
+        delayed_payment_basepoint,
+        htlc_basepoint,
+        first_per_commitment_point,
+        second_per_commitment_point,
+    ] = OPEN_CHANNEL2_SECRETS.map(|sk| {
+        let sk = b.append(Operation::LoadPrivateKey(sk), &[]);
+        b.append(Operation::DerivePoint, &[sk])
+    });
+
+    let inputs = [
+        b.append(Operation::LoadChainHashFromContext, &[]),
+        b.append(
+            Operation::DeriveTemporaryChannelIdV2,
+            &[revocation_basepoint],
+        ),
+        b.append(Operation::LoadFeeratePerKw(oc.funding_feerate_perkw), &[]),
+        b.append(
+            Operation::LoadFeeratePerKw(oc.commitment_feerate_perkw),
+            &[],
+        ),
+        b.append(Operation::LoadAmount(oc.funding_satoshis), &[]),
+        b.append(Operation::LoadAmount(oc.dust_limit_satoshis), &[]),
+        b.append(Operation::LoadAmount(oc.max_htlc_value_in_flight_msat), &[]),
+        b.append(Operation::LoadAmount(oc.htlc_minimum_msat), &[]),
+        b.append(Operation::LoadU16(oc.to_self_delay), &[]),
+        b.append(Operation::LoadU16(oc.max_accepted_htlcs), &[]),
+        b.append(Operation::LoadBlockHeight(oc.locktime), &[]),
+        funding_pubkey,
+        revocation_basepoint,
+        payment_basepoint,
+        delayed_payment_basepoint,
+        htlc_basepoint,
+        first_per_commitment_point,
+        second_per_commitment_point,
+        b.append(Operation::LoadU8(oc.channel_flags), &[]),
+        b.append(
+            Operation::LoadBytes(oc.tlvs.upfront_shutdown_script.clone().unwrap_or_default()),
+            &[],
+        ),
+        b.append(
+            Operation::LoadFeatures(oc.tlvs.channel_type.clone().unwrap_or_default()),
+            &[],
+        ),
+    ];
+
+    b.append(
+        Operation::BuildOpenChannel2 {
+            require_confirmed_inputs: oc.tlvs.require_confirmed_inputs,
+        },
+        &inputs,
+    )
+}
+
+/// Emits `oc` and sends it, returning the `SendOpenChannel2` result: an affine
+/// variable a single `RecvAcceptChannel2` may consume.
+pub fn send_open_channel2(b: &mut ProgramBuilder, oc: &OpenChannel2) -> usize {
+    let built = build_open_channel2(b, oc);
+    b.append(Operation::SendOpenChannel2, &[built])
+}
+
+/// The variables a v2 channel negotiation produces.
+#[derive(Clone, Copy)]
+pub struct NegotiatedChannel2 {
+    /// The `SendOpenChannel2` result.
+    pub sent: usize,
+    /// The `RecvAcceptChannel2` result.
+    pub accept_channel2: usize,
+}
+
+/// Emits `oc`, sends it, and receives the peer's `accept_channel2`.
+pub fn negotiate_channel2(b: &mut ProgramBuilder, oc: &OpenChannel2) -> NegotiatedChannel2 {
+    let sent = send_open_channel2(b, oc);
+    let accept_channel2 = b.append(Operation::RecvAcceptChannel2, &[sent]);
+
+    NegotiatedChannel2 {
+        sent,
+        accept_channel2,
+    }
+}
+
+/// A program that negotiates `oc`.
+pub fn negotiate_channel2_program(oc: &OpenChannel2) -> Program {
+    let mut b = ProgramBuilder::new();
+    negotiate_channel2(&mut b, oc);
 
     b.build()
 }

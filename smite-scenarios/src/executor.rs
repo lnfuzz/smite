@@ -8,10 +8,11 @@ use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use bitcoin::{OutPoint, ScriptBuf, Txid};
 use smite::bitcoin::{BitcoinCli, TxBlockPosition, Utxo};
 use smite::bolt::{
-    AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
-    ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated, FundingSigned, Message,
-    MessageType, NodeAnnouncement, OpenChannel, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong,
-    ShortChannelId, Shutdown, TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
+    AcceptChannel, AcceptChannel2, AnnouncementSignatures, ChannelAnnouncement, ChannelId,
+    ChannelReady, ChannelReadyTlvs, ChannelUpdate, Features, FromMessage, FundingCreated,
+    FundingSigned, Message, MessageType, NodeAnnouncement, OpenChannel, OpenChannel2,
+    OpenChannel2Tlvs, OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong, ShortChannelId, Shutdown,
+    TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
 use smite::channel_tx::{
@@ -24,12 +25,12 @@ use smite::oracles::{
     AcceptChannelContext, AcceptChannelOracle, ChannelReadyContext, ChannelReadyOracle,
     FundingSignedContext, FundingSignedOracle, Oracle,
 };
-use smite::pending_channel::{KeyOrigin, PendingChannel};
+use smite::pending_channel::{KeyOrigin, PendingChannel, PendingChannelV2};
 use smite::violation::Violation;
 
 use super::message_log::{describe, describe_encoded};
 use super::targets::TargetRpc;
-use smite_ir::operation::{AcceptChannelField, InvoiceField};
+use smite_ir::operation::{AcceptChannel2Field, AcceptChannelField, InvoiceField};
 use smite_ir::{Operation, Program, Variable, VariableType};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -260,6 +261,9 @@ pub struct Executor<C, B, R> {
     /// `temporary_channel_id`, so the funding flow can build commitments from
     /// the parameters actually sent on the wire.
     negotiations: HashMap<TemporaryChannelId, PendingChannel>,
+    /// Channel establishment v2 negotiation state, keyed by
+    /// `temporary_channel_id`.
+    negotiations_v2: HashMap<TemporaryChannelId, PendingChannelV2>,
     /// Every pubkey revealed on the wire by either side, mapped to its origin.
     /// We may send the same pubkey more than once, keeping its first origin.
     /// The target must not send a pubkey whose private key is or will be known.
@@ -302,6 +306,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             context,
             channel_states: HashMap::new(),
             negotiations: HashMap::new(),
+            negotiations_v2: HashMap::new(),
             revealed_pubkeys,
             revealed_scids: HashMap::new(),
             private_mempool: Vec::new(),
@@ -411,6 +416,11 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     Some(extract_invoice_field(invoice, *field))
                 }
 
+                Operation::ExtractAcceptChannel2(field) => {
+                    let ac = resolve_accept_channel2(&variables, instr.inputs[0]);
+                    Some(extract_accept_channel2_field(ac, *field))
+                }
+
                 Operation::CreateFundingTransaction => {
                     let ft = create_funding_transaction(
                         &variables,
@@ -439,6 +449,14 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 Operation::BuildOpenChannel => {
                     let oc = build_open_channel(&variables, &instr.inputs);
                     Some(Variable::OpenChannelMessage(oc))
+                }
+
+                Operation::BuildOpenChannel2 {
+                    require_confirmed_inputs,
+                } => {
+                    let oc =
+                        build_open_channel2(&variables, &instr.inputs, *require_confirmed_inputs);
+                    Some(Variable::OpenChannel2Message(oc))
                 }
 
                 Operation::BuildChannelAnnouncement => {
@@ -483,6 +501,19 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     let encoded = Message::OpenChannel(oc.clone()).encode();
                     self.send(&encoded, start)?;
                     Some(Variable::SentOpenChannel)
+                }
+
+                Operation::SendOpenChannel2 => {
+                    let oc = resolve_open_channel2_message(&variables, instr.inputs[0]);
+                    record_send_open_channel2(
+                        &mut self.negotiations_v2,
+                        &mut self.revealed_pubkeys,
+                        oc,
+                        variables.len(),
+                    );
+                    let encoded = Message::OpenChannel2(oc.clone()).encode();
+                    self.send(&encoded, start)?;
+                    Some(Variable::SentOpenChannel2)
                 }
 
                 Operation::SendFundingCreated => {
@@ -547,6 +578,20 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &ac,
                     );
                     Some(Variable::AcceptChannel(ac))
+                }
+
+                Operation::RecvAcceptChannel2 => {
+                    consume_affine(
+                        &mut variables,
+                        instr.inputs[0],
+                        instr.operation.input_types()[0],
+                    );
+                    log::debug!("[{:?}] RecvAcceptChannel2: waiting", start.elapsed());
+                    let ac: AcceptChannel2 = self.recv_bolt(RECV_IDLE_TIMEOUT, start)?;
+                    // TODO: Record the target's pubkeys in `revealed_pubkeys`
+                    // once an `accept_channel2` oracle checks them for reuse.
+                    record_recv_accept_channel2(&mut self.negotiations_v2, &ac);
+                    Some(Variable::AcceptChannel2(ac))
                 }
 
                 Operation::RecvFundingSigned => {
@@ -833,6 +878,12 @@ define_resolver!(
 );
 define_resolver!(resolve_accept_channel, AcceptChannel, &AcceptChannel);
 define_resolver!(
+    resolve_open_channel2_message,
+    OpenChannel2Message,
+    &OpenChannel2
+);
+define_resolver!(resolve_accept_channel2, AcceptChannel2, &AcceptChannel2);
+define_resolver!(
     resolve_funding_transaction,
     FundingTransaction,
     &FundingTransaction
@@ -923,6 +974,40 @@ fn build_open_channel(variables: &[Option<Variable>], inputs: &[usize]) -> OpenC
             // not negotiated is not.
             upfront_shutdown_script: Some(resolve_bytes(variables, inputs[18]).to_vec()),
             channel_type: nonempty_or_none(resolve_features(variables, inputs[19])),
+        },
+    }
+}
+
+/// Builds an `OpenChannel2` from 21 input variables (wire order).
+fn build_open_channel2(
+    variables: &[Option<Variable>],
+    inputs: &[usize],
+    require_confirmed_inputs: bool,
+) -> OpenChannel2 {
+    OpenChannel2 {
+        chain_hash: resolve_chain_hash(variables, inputs[0]),
+        temporary_channel_id: resolve_channel_id(variables, inputs[1]),
+        funding_feerate_perkw: resolve_feerate(variables, inputs[2]),
+        commitment_feerate_perkw: resolve_feerate(variables, inputs[3]),
+        funding_satoshis: resolve_amount(variables, inputs[4]),
+        dust_limit_satoshis: resolve_amount(variables, inputs[5]),
+        max_htlc_value_in_flight_msat: resolve_amount(variables, inputs[6]),
+        htlc_minimum_msat: resolve_amount(variables, inputs[7]),
+        to_self_delay: resolve_u16(variables, inputs[8]),
+        max_accepted_htlcs: resolve_u16(variables, inputs[9]),
+        locktime: resolve_block_height(variables, inputs[10]),
+        funding_pubkey: resolve_pubkey(variables, inputs[11]),
+        revocation_basepoint: resolve_pubkey(variables, inputs[12]),
+        payment_basepoint: resolve_pubkey(variables, inputs[13]),
+        delayed_payment_basepoint: resolve_pubkey(variables, inputs[14]),
+        htlc_basepoint: resolve_pubkey(variables, inputs[15]),
+        first_per_commitment_point: resolve_pubkey(variables, inputs[16]),
+        second_per_commitment_point: resolve_pubkey(variables, inputs[17]),
+        channel_flags: resolve_u8(variables, inputs[18]),
+        tlvs: OpenChannel2Tlvs {
+            upfront_shutdown_script: Some(resolve_bytes(variables, inputs[19]).to_vec()),
+            channel_type: nonempty_or_none(resolve_features(variables, inputs[20])),
+            require_confirmed_inputs,
         },
     }
 }
@@ -1499,6 +1584,64 @@ fn record_send_open_channel(
     );
 }
 
+/// Records a sent `open_channel2` in `negotiations_v2`, and its seven pubkeys
+/// in `revealed_pubkeys` as ours, keeping only the first origin of each.
+/// `instruction` is the index of the `SendOpenChannel2` instruction.
+///
+/// A reused `temporary_channel_id` keeps the first negotiation until its
+/// `accept_channel2` arrives, then starts a new one: from there the channel is
+/// known by the `channel_id` derived from both revocation basepoints.
+fn record_send_open_channel2(
+    negotiations_v2: &mut HashMap<TemporaryChannelId, PendingChannelV2>,
+    revealed_pubkeys: &mut HashMap<PublicKey, KeyOrigin>,
+    open_channel2: &OpenChannel2,
+    instruction: usize,
+) {
+    for pubkey in open_channel2.pubkeys() {
+        revealed_pubkeys
+            .entry(pubkey)
+            .or_insert(KeyOrigin::Ours { instruction });
+    }
+
+    if negotiations_v2
+        .get(&open_channel2.temporary_channel_id)
+        .is_some_and(|pending| pending.accept_channel2.is_none())
+    {
+        return;
+    }
+
+    negotiations_v2.insert(
+        open_channel2.temporary_channel_id,
+        PendingChannelV2 {
+            open_channel2: open_channel2.clone(),
+            accept_channel2: None,
+        },
+    );
+}
+
+/// Pairs a received `accept_channel2` with the recorded `open_channel2` of the
+/// same `temporary_channel_id`.
+///
+/// Ignores one whose `temporary_channel_id` we never sent, and a repeated one,
+/// keeping the first.
+///
+/// TODO: Report both as violations from an `accept_channel2` oracle, as
+/// `AcceptChannelOracle` does for v1.
+fn record_recv_accept_channel2(
+    negotiations_v2: &mut HashMap<TemporaryChannelId, PendingChannelV2>,
+    accept_channel2: &AcceptChannel2,
+) {
+    let id = accept_channel2.temporary_channel_id;
+    match negotiations_v2.get_mut(&id) {
+        Some(PendingChannelV2 {
+            accept_channel2: accepted @ None,
+            ..
+        }) => *accepted = Some(accept_channel2.clone()),
+        Some(_) => log::debug!("ignored accept_channel2 for {id}: already accepted"),
+        None => log::debug!("ignored accept_channel2 for {id}: no open_channel2 sent"),
+    }
+}
+
 /// Pairs a received `accept_channel` with the recorded `open_channel` of the
 /// same `temporary_channel_id`, and records its pubkeys in `revealed_pubkeys`.
 ///
@@ -1653,6 +1796,41 @@ fn extract_invoice_field(invoice: &Invoice, field: InvoiceField) -> Variable {
     match field {
         InvoiceField::PaymentHash => Variable::PaymentField(invoice.payment_hash),
         InvoiceField::PaymentSecret => Variable::PaymentField(invoice.payment_secret),
+    }
+}
+
+/// Extracts a field from a parsed `accept_channel2` message.
+fn extract_accept_channel2_field(ac: &AcceptChannel2, field: AcceptChannel2Field) -> Variable {
+    match field {
+        AcceptChannel2Field::TemporaryChannelId => Variable::ChannelId(ac.temporary_channel_id),
+        AcceptChannel2Field::FundingSatoshis => Variable::Amount(ac.funding_satoshis),
+        AcceptChannel2Field::DustLimitSatoshis => Variable::Amount(ac.dust_limit_satoshis),
+        AcceptChannel2Field::MaxHtlcValueInFlightMsat => {
+            Variable::Amount(ac.max_htlc_value_in_flight_msat)
+        }
+        AcceptChannel2Field::HtlcMinimumMsat => Variable::Amount(ac.htlc_minimum_msat),
+        AcceptChannel2Field::MinimumDepth => Variable::BlockHeight(ac.minimum_depth),
+        AcceptChannel2Field::ToSelfDelay => Variable::U16(ac.to_self_delay),
+        AcceptChannel2Field::MaxAcceptedHtlcs => Variable::U16(ac.max_accepted_htlcs),
+        AcceptChannel2Field::FundingPubkey => Variable::Point(ac.funding_pubkey),
+        AcceptChannel2Field::RevocationBasepoint => Variable::Point(ac.revocation_basepoint),
+        AcceptChannel2Field::PaymentBasepoint => Variable::Point(ac.payment_basepoint),
+        AcceptChannel2Field::DelayedPaymentBasepoint => {
+            Variable::Point(ac.delayed_payment_basepoint)
+        }
+        AcceptChannel2Field::HtlcBasepoint => Variable::Point(ac.htlc_basepoint),
+        AcceptChannel2Field::FirstPerCommitmentPoint => {
+            Variable::Point(ac.first_per_commitment_point)
+        }
+        AcceptChannel2Field::SecondPerCommitmentPoint => {
+            Variable::Point(ac.second_per_commitment_point)
+        }
+        AcceptChannel2Field::UpfrontShutdownScript => {
+            Variable::Bytes(ac.tlvs.upfront_shutdown_script.clone().unwrap_or_default())
+        }
+        AcceptChannel2Field::ChannelType => {
+            Variable::Features(ac.tlvs.channel_type.clone().unwrap_or_default())
+        }
     }
 }
 

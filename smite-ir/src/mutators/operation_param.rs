@@ -82,7 +82,13 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) {
             *v = rng.random_range(1..=16);
         }
         Operation::ExtractAcceptChannel(field) => mutate_extract_field(field, rng),
+        Operation::ExtractAcceptChannel2(field) => mutate_extract_field(field, rng),
         Operation::ExtractInvoice(field) => mutate_extract_field(field, rng),
+        Operation::BuildOpenChannel2 {
+            require_confirmed_inputs,
+        } => {
+            *require_confirmed_inputs = !*require_confirmed_inputs;
+        }
         Operation::BuildNodeAnnouncement { rgb_color, alias } => {
             // Randomly mutate rgb_color or alias bytes in place; never change
             // their lengths (array types prevent it).
@@ -113,10 +119,12 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) {
         | Operation::BuildAnnouncementSignatures
         | Operation::SendMessage
         | Operation::SendOpenChannel
+        | Operation::SendOpenChannel2
         | Operation::SendFundingCreated
         | Operation::SendUpdateAddHtlc
         | Operation::SendShutdown
         | Operation::RecvAcceptChannel
+        | Operation::RecvAcceptChannel2
         | Operation::RecvFundingSigned
         | Operation::RecvChannelReady
         | Operation::RecvShutdown

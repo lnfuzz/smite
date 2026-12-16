@@ -1,11 +1,13 @@
 //! BOLT 2 channel negotiation state.
 //!
-//! Remembers the `open_channel`/`accept_channel` parameters of each channel
-//! being established, so later steps can build commitments from them. It also
-//! tracks the origin of each pubkey sent on the wire, so pubkey reuse can be
-//! reported.
+//! Remembers the `open_channel`/`accept_channel` (or v2 `open_channel2`/
+//! `accept_channel2`) parameters of each channel being established, so later
+//! steps can build commitments from them. It also tracks the origin of each
+//! pubkey sent on the wire, so pubkey reuse can be reported.
 
-use crate::bolt::{AcceptChannel, ChannelId, OpenChannel, TemporaryChannelId};
+use crate::bolt::{
+    AcceptChannel, AcceptChannel2, ChannelId, OpenChannel, OpenChannel2, TemporaryChannelId,
+};
 use std::fmt;
 
 /// Negotiation parameters for a channel being established.
@@ -17,6 +19,13 @@ pub struct PendingChannel {
     pub open_channel: OpenChannel,
     pub accept_channel: Option<AcceptChannel>,
     pub funding_built: bool,
+}
+
+/// Negotiation parameters for a channel being established with the v2
+/// (dual-funded) protocol.
+pub struct PendingChannelV2 {
+    pub open_channel2: OpenChannel2,
+    pub accept_channel2: Option<AcceptChannel2>,
 }
 
 /// The origin of a pubkey sent on the wire.

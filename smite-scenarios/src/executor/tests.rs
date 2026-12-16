@@ -9,13 +9,14 @@ use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use harness::*;
 use programs::*;
 use smite::bolt::{
-    AcceptChannelTlvs, ChannelReadyTlvs, GossipTimestampFilter, Init, Ping, QueryShortChannelIds,
-    QueryShortChannelIdsTlvs, ReplyShortChannelIdsEnd,
+    AcceptChannel2Tlvs, AcceptChannelTlvs, ChannelReadyTlvs, ChannelTypeVariant,
+    GossipTimestampFilter, Init, Ping, QueryShortChannelIds, QueryShortChannelIdsTlvs,
+    ReplyShortChannelIdsEnd,
 };
 use smite::invoice::InvoiceError;
 use smite_ir::Instruction;
 use smite_ir::builder::ProgramBuilder;
-use smite_ir::operation::ShutdownScriptVariant;
+use smite_ir::operation::{ExtractField, ShutdownScriptVariant};
 use std::io::ErrorKind;
 
 // -- execute() tests --
@@ -2417,6 +2418,273 @@ fn execute_recv_channel_ready_rejects_reused_our_channel_ready_pubkey() {
     )));
 }
 
+// -- Channel establishment v2 --
+
+#[test]
+fn execute_send_open_channel2() {
+    let oc = OpenChannel2 {
+        tlvs: OpenChannel2Tlvs {
+            require_confirmed_inputs: true,
+            ..sample_open_channel2().tlvs
+        },
+        ..sample_open_channel2()
+    };
+    let mut b = ProgramBuilder::new();
+    send_open_channel2(&mut b, &oc);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    // A zero-length `upfront_shutdown_script` is the BOLT 2 opt-out, so it is
+    // sent rather than omitted.
+    assert_eq!(fx.sent_len(), 1);
+    assert_eq!(fx.sent::<OpenChannel2>(0), oc);
+    let pending = fx.negotiation_v2(&oc.temporary_channel_id);
+    assert_eq!(pending.open_channel2, oc);
+    assert_eq!(pending.accept_channel2, None);
+}
+
+#[test]
+fn execute_send_open_channel2_omits_empty_channel_type() {
+    let oc = OpenChannel2 {
+        tlvs: OpenChannel2Tlvs {
+            channel_type: None,
+            ..sample_open_channel2().tlvs
+        },
+        ..sample_open_channel2()
+    };
+    let mut b = ProgramBuilder::new();
+    send_open_channel2(&mut b, &oc);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    // Keeps the receiver's BOLT 2 "MUST fail if `channel_type` is not set"
+    // path reachable.
+    assert_eq!(fx.sent::<OpenChannel2>(0).tlvs.channel_type, None);
+}
+
+#[test]
+fn execute_send_open_channel2_reused_temporary_channel_id_keeps_first() {
+    let first = sample_open_channel2();
+    let second = OpenChannel2 {
+        funding_satoshis: first.funding_satoshis + 1,
+        ..first.clone()
+    };
+    let mut b = ProgramBuilder::new();
+    send_open_channel2(&mut b, &first);
+    send_open_channel2(&mut b, &second);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    assert_eq!(fx.sent::<OpenChannel2>(1), second);
+    assert_eq!(
+        fx.negotiation_v2(&first.temporary_channel_id).open_channel2,
+        first
+    );
+}
+
+#[test]
+fn execute_send_open_channel2_reused_temporary_channel_id_after_accept_replaces() {
+    let first = sample_open_channel2();
+    let second = OpenChannel2 {
+        funding_satoshis: first.funding_satoshis + 1,
+        ..first.clone()
+    };
+    let second_accept = AcceptChannel2 {
+        revocation_basepoint: sample_pubkey(42),
+        ..sample_accept_channel2()
+    };
+    let mut b = ProgramBuilder::new();
+    negotiate_channel2(&mut b, &first);
+    negotiate_channel2(&mut b, &second);
+
+    let mut fx = Fixture::new()
+        .queue(&Message::AcceptChannel2(sample_accept_channel2()))
+        .queue(&Message::AcceptChannel2(second_accept.clone()));
+    fx.run(&b.build());
+
+    let pending = fx.negotiation_v2(&first.temporary_channel_id);
+    assert_eq!(pending.open_channel2, second);
+    assert_eq!(pending.accept_channel2.as_ref(), Some(&second_accept));
+}
+
+#[test]
+fn execute_recv_accept_channel2_records_negotiation() {
+    let oc = sample_open_channel2();
+    let ac = sample_accept_channel2();
+
+    let mut fx = Fixture::new().queue(&Message::AcceptChannel2(ac.clone()));
+    fx.run(&negotiate_channel2_program(&oc));
+
+    let pending = fx.negotiation_v2(&oc.temporary_channel_id);
+    assert_eq!(pending.accept_channel2.as_ref(), Some(&ac));
+}
+
+#[test]
+fn execute_recv_accept_channel2_unknown_temporary_channel_id_is_ignored() {
+    // The target answers with a `temporary_channel_id` we never sent.
+    let oc = sample_open_channel2();
+    let ac = AcceptChannel2 {
+        temporary_channel_id: ChannelId::new([0x99; 32]),
+        ..sample_accept_channel2()
+    };
+
+    let mut fx = Fixture::new().queue(&Message::AcceptChannel2(ac));
+    fx.run(&negotiate_channel2_program(&oc));
+
+    assert_eq!(
+        fx.negotiation_v2(&oc.temporary_channel_id).accept_channel2,
+        None
+    );
+}
+
+#[test]
+fn execute_recv_accept_channel2_repeated_keeps_first() {
+    let oc = sample_open_channel2();
+    let first = sample_accept_channel2();
+    let second = AcceptChannel2 {
+        revocation_basepoint: sample_pubkey(42),
+        ..first.clone()
+    };
+    // Both `open_channel2`s are sent before either answer, so the second answer
+    // finds the negotiation already accepted.
+    let mut b = ProgramBuilder::new();
+    let sent_first = send_open_channel2(&mut b, &oc);
+    let sent_second = send_open_channel2(&mut b, &oc);
+    b.append(Operation::RecvAcceptChannel2, &[sent_first]);
+    b.append(Operation::RecvAcceptChannel2, &[sent_second]);
+
+    let mut fx = Fixture::new()
+        .queue(&Message::AcceptChannel2(first.clone()))
+        .queue(&Message::AcceptChannel2(second));
+    fx.run(&b.build());
+
+    let pending = fx.negotiation_v2(&oc.temporary_channel_id);
+    assert_eq!(pending.accept_channel2.as_ref(), Some(&first));
+}
+
+#[test]
+fn execute_recv_accept_channel2_unexpected_message() {
+    let err = Fixture::new()
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel2_program(&sample_open_channel2()));
+
+    assert!(
+        matches!(
+            err,
+            ExecuteError::UnexpectedMessage {
+                expected: MessageType::ACCEPT_CHANNEL2,
+                got: MessageType::ACCEPT_CHANNEL,
+            }
+        ),
+        "unexpected error: {err}",
+    );
+}
+
+#[test]
+fn execute_recv_accept_channel_rejects_reused_open_channel2_pubkey() {
+    // The `accept_channel` reuses the `second_per_commitment_point` of our
+    // earlier `open_channel2`, a field v1 has no counterpart for.
+    let reused = sample_open_channel2().second_per_commitment_point;
+
+    let mut b = ProgramBuilder::new();
+    let sent_open_channel2 = send_open_channel2(&mut b, &sample_open_channel2());
+    let open_channel = send_open_channel(&mut b, &announced_open_channel());
+    b.append(Operation::RecvAcceptChannel, &[open_channel.sent]);
+
+    let err = Fixture::new()
+        .queue(&Message::AcceptChannel(AcceptChannel {
+            first_per_commitment_point: reused,
+            ..sample_accept_channel()
+        }))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidAcceptChannel(_, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert!(reason.contains(&format!(
+        "pubkey reuse: first_per_commitment_point {reused} reuses our key from instruction {sent_open_channel2}",
+    )));
+}
+
+#[test]
+fn execute_send_open_channel2_keeps_target_static_origin() {
+    // Our `open_channel2` echoes the target's node pubkey as its
+    // `funding_pubkey`. The key stays the target's, so its later reuse as a
+    // static pubkey is allowed.
+    let mut b = ProgramBuilder::new();
+    let target_pubkey = b.append(Operation::LoadTargetPubkeyFromContext, &[]);
+    let built = programs::build_open_channel2(&mut b, &sample_open_channel2());
+    b.append(Operation::SendOpenChannel2, &[built]);
+    negotiate_channel(&mut b, &announced_open_channel());
+    let mut program = b.build();
+    program.instructions[built].inputs[11] = target_pubkey;
+
+    let mut fx = Fixture::new().queue(&Message::AcceptChannel(AcceptChannel {
+        funding_pubkey: sample_context().target_pubkey,
+        ..sample_accept_channel()
+    }));
+    fx.run(&program);
+
+    assert_eq!(
+        fx.sent::<OpenChannel2>(0).funding_pubkey,
+        sample_context().target_pubkey
+    );
+    assert!(
+        fx.negotiation(&TEMPORARY_CHANNEL_ID)
+            .accept_channel
+            .is_some()
+    );
+}
+
+#[test]
+fn execute_extract_accept_channel2_fields() {
+    let mut b = ProgramBuilder::new();
+    let negotiated = negotiate_channel2(&mut b, &sample_open_channel2());
+    for &field in AcceptChannel2Field::ALL {
+        b.append(
+            Operation::ExtractAcceptChannel2(field),
+            &[negotiated.accept_channel2],
+        );
+    }
+
+    // Every field resolves its input.
+    Fixture::new()
+        .queue(&Message::AcceptChannel2(sample_accept_channel2()))
+        .run(&b.build());
+}
+
+#[test]
+#[should_panic(expected = "expected OpenChannel2Message, got Amount")]
+fn execute_send_open_channel2_wrong_type_panics() {
+    Fixture::new().run(&raw_program(&[
+        (Operation::LoadAmount(42), &[]),
+        (Operation::SendOpenChannel2, &[0]),
+    ]));
+}
+
+#[test]
+#[should_panic(expected = "is void")]
+fn execute_recv_accept_channel2_affine_overuse_panics() {
+    let mut b = ProgramBuilder::new();
+    let negotiated = negotiate_channel2(&mut b, &sample_open_channel2());
+    let mut program = b.build();
+
+    // `ProgramBuilder` rejects the reuse itself, so we manually append the
+    // second receive instruction.
+    program.instructions.push(Instruction {
+        operation: Operation::RecvAcceptChannel2,
+        inputs: vec![negotiated.sent],
+    });
+
+    Fixture::new()
+        .queue(&Message::AcceptChannel2(sample_accept_channel2()))
+        .queue(&Message::AcceptChannel2(sample_accept_channel2()))
+        .run(&program);
+}
+
 // -- extract_accept_channel_field tests --
 
 // TODO: Once we can actually construct and send accept_channel messages, it
@@ -2522,6 +2790,90 @@ fn extract_tlvs_absent() {
     );
     assert_eq!(
         extract_accept_channel_field(&ac, AcceptChannelField::ChannelType),
+        Variable::Features(vec![])
+    );
+}
+
+#[test]
+fn extract_v2_fields() {
+    let ac = sample_accept_channel2();
+    let expected = [
+        (
+            AcceptChannel2Field::TemporaryChannelId,
+            Variable::ChannelId(sample_open_channel2().temporary_channel_id),
+        ),
+        (AcceptChannel2Field::FundingSatoshis, Variable::Amount(0)),
+        (
+            AcceptChannel2Field::DustLimitSatoshis,
+            Variable::Amount(546),
+        ),
+        (
+            AcceptChannel2Field::MaxHtlcValueInFlightMsat,
+            Variable::Amount(100_000_000),
+        ),
+        (
+            AcceptChannel2Field::HtlcMinimumMsat,
+            Variable::Amount(1_000),
+        ),
+        (AcceptChannel2Field::MinimumDepth, Variable::BlockHeight(6)),
+        (AcceptChannel2Field::ToSelfDelay, Variable::U16(144)),
+        (AcceptChannel2Field::MaxAcceptedHtlcs, Variable::U16(483)),
+        (
+            AcceptChannel2Field::FundingPubkey,
+            Variable::Point(sample_pubkey(11)),
+        ),
+        (
+            AcceptChannel2Field::RevocationBasepoint,
+            Variable::Point(sample_pubkey(12)),
+        ),
+        (
+            AcceptChannel2Field::PaymentBasepoint,
+            Variable::Point(sample_pubkey(13)),
+        ),
+        (
+            AcceptChannel2Field::DelayedPaymentBasepoint,
+            Variable::Point(sample_pubkey(14)),
+        ),
+        (
+            AcceptChannel2Field::HtlcBasepoint,
+            Variable::Point(sample_pubkey(15)),
+        ),
+        (
+            AcceptChannel2Field::FirstPerCommitmentPoint,
+            Variable::Point(sample_pubkey(16)),
+        ),
+        (
+            AcceptChannel2Field::SecondPerCommitmentPoint,
+            Variable::Point(sample_pubkey(17)),
+        ),
+        (
+            AcceptChannel2Field::UpfrontShutdownScript,
+            Variable::Bytes(vec![0xde, 0xad]),
+        ),
+        (
+            AcceptChannel2Field::ChannelType,
+            Variable::Features(ChannelTypeVariant::Anchors.encode()),
+        ),
+    ];
+    assert_eq!(expected.len(), AcceptChannel2Field::ALL.len());
+    for (field, value) in expected {
+        assert_eq!(value.var_type(), field.output_type(), "{field}");
+        assert_eq!(extract_accept_channel2_field(&ac, field), value, "{field}");
+    }
+}
+
+#[test]
+fn extract_v2_tlvs_absent() {
+    let ac = AcceptChannel2 {
+        tlvs: AcceptChannel2Tlvs::default(),
+        ..sample_accept_channel2()
+    };
+    assert_eq!(
+        extract_accept_channel2_field(&ac, AcceptChannel2Field::UpfrontShutdownScript),
+        Variable::Bytes(vec![])
+    );
+    assert_eq!(
+        extract_accept_channel2_field(&ac, AcceptChannel2Field::ChannelType),
         Variable::Features(vec![])
     );
 }
