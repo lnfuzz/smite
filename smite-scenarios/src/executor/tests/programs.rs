@@ -315,7 +315,13 @@ pub struct FundedChannel {
 /// Negotiates [`funded_open_channel`], sends `funding_created` and receives the
 /// peer's `funding_signed`.
 pub fn fund_channel(b: &mut ProgramBuilder) -> FundedChannel {
-    let negotiated = negotiate_channel(b, &funded_open_channel());
+    fund_channel_with(b, &funded_open_channel())
+}
+
+/// Negotiates `oc`, sends `funding_created` and receives the peer's
+/// `funding_signed`.
+pub fn fund_channel_with(b: &mut ProgramBuilder, oc: &SampleOpenChannel) -> FundedChannel {
+    let negotiated = negotiate_channel(b, oc);
     let funding_created = send_funding_created(b);
     let channel_id = b.append(Operation::RecvFundingSigned, &[funding_created.sent]);
 

@@ -540,6 +540,15 @@ pub fn sample_update_add_htlc() -> SampleUpdateAddHtlc {
     }
 }
 
+/// A [`sample_update_add_htlc`] whose amount equals the target's dust limit,
+/// so it is trimmed from the target's commitment.
+pub fn dust_update_add_htlc() -> SampleUpdateAddHtlc {
+    SampleUpdateAddHtlc {
+        amount_msat: funded_accept_channel().dust_limit_satoshis * 1000,
+        ..sample_update_add_htlc()
+    }
+}
+
 // -- Funding fixture --
 //
 // The funding keys are chosen from BOLT 3 test vectors. All other constants are
@@ -616,12 +625,37 @@ pub fn channel_ready_reply(second_per_commitment_point: PublicKey) -> Message {
     })
 }
 
+/// The target's `revoke_and_ack` for the funding flow's channel, revealing
+/// `per_commitment_secret` of the commitment it revokes.
+pub fn revoke_and_ack_reply(
+    per_commitment_secret: SecretKey,
+    next_per_commitment_point: PublicKey,
+) -> Message {
+    Message::RevokeAndAck(RevokeAndAck {
+        channel_id: funding_channel_id(),
+        per_commitment_secret: per_commitment_secret.secret_bytes(),
+        next_per_commitment_point,
+    })
+}
+
 /// A fixture with the target's `accept_channel` and `funding_signed` for the
 /// funding flow queued.
 pub fn recv_funding_signed_fixture() -> Fixture {
     Fixture::new()
         .queue(&Message::AcceptChannel(funded_accept_channel()))
         .queue(&funding_signed_reply())
+}
+
+/// A fixture with the target's `accept_channel` and `funding_signed` for
+/// [`unpushed_open_channel`] queued.
+pub fn recv_unpushed_funding_signed_fixture() -> Fixture {
+    Fixture::new()
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&Message::FundingSigned(funding_signed_for(
+            &unpushed_open_channel().message,
+            &funded_accept_channel(),
+            funding_outpoint(),
+        )))
 }
 
 /// A [`recv_funding_signed_fixture`] with the target's `channel_ready` queued
@@ -641,6 +675,16 @@ pub fn funded_open_channel() -> SampleOpenChannel {
     oc.message.push_msat = 3_000_000_000;
     oc.message.feerate_per_kw = 15_000;
     oc.message.tlvs.channel_type = Some(ChannelTypeVariant::StaticRemoteKey.encode());
+
+    oc
+}
+
+/// A [`funded_open_channel`] that pushes nothing, so the target's commitment
+/// has no `to_local` output. It funds the same transaction, so the channel id
+/// is unchanged.
+pub fn unpushed_open_channel() -> SampleOpenChannel {
+    let mut oc = funded_open_channel();
+    oc.message.push_msat = 0;
 
     oc
 }

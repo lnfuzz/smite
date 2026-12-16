@@ -772,6 +772,40 @@ fn execute_recv_accept_channel_rejects_reused_target_channel_ready_pubkey() {
 }
 
 #[test]
+fn execute_recv_accept_channel_rejects_reused_target_revoke_and_ack_pubkey() {
+    // The `revoke_and_ack` revoking commitment 0 reveals the point for
+    // commitment 2, which the next `accept_channel` reuses.
+    let (fx, _) = recv_channel_ready_fixture();
+    let target_pcp = sample_pubkey(8);
+    let accept_channel = AcceptChannel {
+        delayed_payment_basepoint: target_pcp,
+        ..sample_accept_channel()
+    };
+
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    negotiate_channel(&mut b, &announced_open_channel());
+
+    let err = fx
+        .queue(&revoke_and_ack_reply(sample_secret_key(10), target_pcp))
+        .queue(&Message::AcceptChannel(accept_channel.clone()))
+        .run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidAcceptChannel(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, accept_channel.temporary_channel_id);
+    assert!(reason.contains(&format!(
+        "pubkey reuse: delayed_payment_basepoint {} reuses target's per-commitment point on channel {} at commitment number 2",
+        accept_channel.delayed_payment_basepoint,
+        funding_channel_id()
+    )));
+}
+
+#[test]
 fn execute_records_only_first_open_channel_for_duplicate_id_before_funding() {
     // First open_channel: funding_satoshis = 100_000.
     // Second open_channel: same temporary_channel_id, funding_satoshis = 200_000.
@@ -1339,10 +1373,7 @@ fn execute_send_channel_ready() {
     // The holder's next per-commitment point must hold the first
     // `channel_ready`'s point, not any subsequent one.
     let state = fx.channel_state(&channel_id);
-    assert_eq!(
-        *state.next_holder_per_commitment_point(),
-        Some(expected_pcp1)
-    );
+    assert_eq!(state.holder_next_per_commitment_point, Some(expected_pcp1));
 }
 
 #[test]
@@ -1492,6 +1523,281 @@ fn execute_create_invoice_rpc_timeout() {
 }
 
 #[test]
+fn execute_send_commitment_signed_unknown_channel() {
+    let channel_id = ChannelId::new([0x7a; 32]);
+    // No channel exists for this channel_id, but still send the
+    // `commitment_signed` to exercise the target's handling of unknown channels.
+    let mut b = ProgramBuilder::new();
+    let channel_id_var = b.append(Operation::LoadChannelId(channel_id.0), &[]);
+    b.append(Operation::SendCommitmentSigned, &[channel_id_var]);
+
+    let mut fx = Fixture::new();
+    fx.run(&b.build());
+
+    // With no commitment to sign, all-zero signatures are sent.
+    let zero_signature =
+        Signature::from_compact(&[0u8; 64]).expect("zero bytes parse as a signature");
+    assert_eq!(fx.sent_len(), 1);
+    let cs: CommitmentSigned = fx.sent(0);
+    assert_eq!(
+        cs,
+        CommitmentSigned {
+            channel_id,
+            signature: zero_signature,
+            htlc_signatures: vec![zero_signature],
+            tlvs: CommitmentSignedTlvs::default(),
+        }
+    );
+    assert!(fx.channel_states().is_empty());
+}
+
+#[test]
+fn execute_send_commitment_signed_htlc_exceeds_balance() {
+    // An HTLC worth the whole channel, more than the opener holds after the
+    // push, cannot be applied to the target's commitment.
+    let htlc = SampleUpdateAddHtlc {
+        amount_msat: funded_open_channel().message.funding_satoshis * 1000,
+        ..sample_update_add_htlc()
+    };
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    send_update_add_htlc(&mut b, funded.channel_id, &htlc);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    let err = recv_funding_signed_fixture().run_err(&b.build());
+    assert!(matches!(
+        err,
+        ExecuteError::Commitment(CommitmentError::HtlcExceedsBalance)
+    ));
+}
+
+#[test]
+fn execute_send_commitment_signed_needed_point_not_owed() {
+    // The push gives the target's commitment a `to_local` output, so signing
+    // it needs point 1. The funding is unconfirmed, so no `channel_ready` is
+    // owed to reveal it.
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    let mut fx = recv_funding_signed_fixture();
+    let err = fx.run_err(&b.build());
+    assert!(matches!(
+        err,
+        ExecuteError::Commitment(CommitmentError::PerCommitmentPointUnknown)
+    ));
+    // It aborts before signing, so no `commitment_signed` with a wrong point is
+    // sent.
+    assert_eq!(fx.sent_len(), 2);
+}
+
+#[test]
+fn execute_send_commitment_signed_before_channel_ready() {
+    // Without a push, and with only a dust HTLC, the target's commitment has no
+    // output derived from its point, so it is signed on the unconfirmed funding
+    // without waiting for a `channel_ready`.
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel_with(&mut b, &unpushed_open_channel());
+    send_update_add_htlc(&mut b, funded.channel_id, &dust_update_add_htlc());
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    let mut fx = recv_unpushed_funding_signed_fixture();
+    fx.run(&b.build());
+
+    // The point of commitment 0 stands in for the unknown point 1.
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.counterparty_commitment_state();
+    assert_eq!(commitment.commitment_number, 1);
+    assert_eq!(
+        commitment.per_commitment_point,
+        funded_accept_channel().first_per_commitment_point
+    );
+
+    // Verify the signatures sent by the opener on the acceptor side.
+    let cs: CommitmentSigned = fx.sent(3);
+    let holder = HolderIdentity {
+        side: Side::Acceptor,
+        funding_privkey: acceptor_funding_sk(),
+        htlc_basepoint_privkey: acceptor_funding_sk(),
+    };
+    assert!(state.config.verify_counterparty_signatures(
+        &state.commitments,
+        &holder,
+        &cs.signature,
+        &cs.htlc_signatures
+    ));
+    assert_eq!(cs.tlvs.funding_txid, Some(funding_outpoint().txid));
+}
+
+#[test]
+fn execute_send_commitment_signed_back_to_back_without_needed_point() {
+    // Without a push, and with only a dust HTLC, the second commitment does not
+    // need the point the `revoke_and_ack` for the first would reveal, so it is
+    // signed without waiting for one.
+    let target_pcp = sample_pubkey(7);
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel_with(&mut b, &unpushed_open_channel());
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+    send_update_add_htlc(&mut b, funded.channel_id, &dust_update_add_htlc());
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    let mut fx = recv_unpushed_funding_signed_fixture().queue(&channel_ready_reply(target_pcp));
+    fx.run(&b.build());
+
+    // Point 1 stands in for the unknown point 2.
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.counterparty_commitment_state();
+    assert_eq!(commitment.commitment_number, 2);
+    assert_eq!(commitment.per_commitment_point, target_pcp);
+
+    // Both `commitment_signed` were sent.
+    assert_eq!(fx.sent_len(), 5);
+
+    // Verify the signatures sent by the opener on the acceptor side.
+    let cs: CommitmentSigned = fx.sent(4);
+    let holder = HolderIdentity {
+        side: Side::Acceptor,
+        funding_privkey: acceptor_funding_sk(),
+        htlc_basepoint_privkey: acceptor_funding_sk(),
+    };
+    assert!(state.config.verify_counterparty_signatures(
+        &state.commitments,
+        &holder,
+        &cs.signature,
+        &cs.htlc_signatures
+    ));
+}
+
+#[test]
+fn execute_send_commitment_signed_waits_for_channel_ready() {
+    // The push gives the target's commitment a `to_local` output, so signing
+    // it needs point 1, which the owed `channel_ready` reveals.
+    let (mut fx, target_pcp) = recv_channel_ready_fixture();
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_update_add_htlc(&mut b, funded.channel_id, &sample_update_add_htlc());
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    fx.run(&b.build());
+
+    // The drain read the owed `channel_ready`.
+    assert_eq!(fx.queued_len(), 0);
+    let state = fx.channel_state(&funding_channel_id());
+    let commitment = state.counterparty_commitment_state();
+    assert_eq!(commitment.commitment_number, 1);
+    assert_eq!(commitment.per_commitment_point, target_pcp);
+
+    // Verify the signatures sent by the opener on the acceptor side.
+    let cs: CommitmentSigned = fx.sent(3);
+    let holder = HolderIdentity {
+        side: Side::Acceptor,
+        funding_privkey: acceptor_funding_sk(),
+        htlc_basepoint_privkey: acceptor_funding_sk(),
+    };
+    assert!(state.config.verify_counterparty_signatures(
+        &state.commitments,
+        &holder,
+        &cs.signature,
+        &cs.htlc_signatures
+    ));
+}
+
+#[test]
+fn execute_send_commitment_signed_waits_for_two_revoke_and_acks() {
+    // Without a push, and with only a dust HTLC, the second commitment does not
+    // need point 2, so it is signed without waiting. The third commits a
+    // non-dust HTLC and needs point 3, which only the second `revoke_and_ack`
+    // reveals, so both are received before signing it.
+    let first_target_pcp = sample_pubkey(8);
+    let second_target_pcp = sample_pubkey(9);
+    let dust_htlc = dust_update_add_htlc();
+    let nondust_htlc = SampleUpdateAddHtlc {
+        id: 1,
+        ..sample_update_add_htlc()
+    };
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel_with(&mut b, &unpushed_open_channel());
+    b.append(Operation::MineBlocks(6), &[]);
+    b.append(Operation::RecvChannelReady, &[]);
+    send_update_add_htlc(&mut b, funded.channel_id, &dust_htlc);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+    send_update_add_htlc(&mut b, funded.channel_id, &nondust_htlc);
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    let mut fx = recv_unpushed_funding_signed_fixture()
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .queue(&revoke_and_ack_reply(
+            sample_secret_key(10),
+            first_target_pcp,
+        ))
+        .queue(&revoke_and_ack_reply(
+            sample_secret_key(7),
+            second_target_pcp,
+        ));
+    fx.run(&b.build());
+
+    // The drain read both `revoke_and_ack`s.
+    assert_eq!(fx.queued_len(), 0);
+
+    // Their points are recorded for commitments 2 and 3, and the next
+    // `revoke_and_ack` revokes commitment 2.
+    let state = fx.channel_state(&funding_channel_id());
+    assert_eq!(
+        state.counterparty_per_commitment_points.get(&2),
+        Some(&first_target_pcp)
+    );
+    assert_eq!(
+        state.counterparty_per_commitment_points.get(&3),
+        Some(&second_target_pcp)
+    );
+    assert_eq!(state.counterparty_next_revocation_number, 2);
+    let commitment = state.counterparty_commitment_state();
+    assert_eq!(commitment.commitment_number, 3);
+    assert_eq!(commitment.per_commitment_point, second_target_pcp);
+
+    // Revoking commitments 0 and 1 moves the dust HTLC onto the holder's
+    // commitment, leaving the third commitment's batch awaiting revocation.
+    let pending = &state.holder_commitment_updates().pending_commit;
+    assert_eq!(pending.len(), 1);
+    let CommitmentUpdate::AddHtlc(htlc) = pending[0] else {
+        panic!("expected a queued HTLC add");
+    };
+    assert_eq!(htlc.id, dust_htlc.id);
+    assert!(state.holder_commitment_updates().pending_revoke.is_empty());
+    let pending_revoke = &state.counterparty_commitment_updates().pending_revoke;
+    assert_eq!(pending_revoke.len(), 1);
+    assert_eq!(pending_revoke[0].len(), 1);
+    let CommitmentUpdate::AddHtlc(htlc) = pending_revoke[0][0] else {
+        panic!("expected one HTLC add awaiting revocation");
+    };
+    assert_eq!(htlc.id, nondust_htlc.id);
+    assert!(
+        state
+            .counterparty_commitment_updates()
+            .pending_commit
+            .is_empty()
+    );
+
+    // Verify the signatures sent by the opener on the acceptor side.
+    let cs: CommitmentSigned = fx.sent(6);
+    assert_eq!(cs.channel_id, funding_channel_id());
+    let holder = HolderIdentity {
+        side: Side::Acceptor,
+        funding_privkey: acceptor_funding_sk(),
+        htlc_basepoint_privkey: acceptor_funding_sk(),
+    };
+    assert!(state.config.verify_counterparty_signatures(
+        &state.commitments,
+        &holder,
+        &cs.signature,
+        &cs.htlc_signatures
+    ));
+}
+
+#[test]
 fn execute_send_shutdown() {
     let channel_id = ChannelId::new([0x7a; 32]);
     let script = ShutdownScriptVariant::P2wpkh([0xab; 20]);
@@ -1570,8 +1876,7 @@ fn execute_recv_channel_ready_invalid_funding_outpoint_is_noop() {
     assert!(!state.is_funding_outpoint_valid);
     assert!(!state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(!state.counterparty_per_commitment_points.contains_key(&1));
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -1593,8 +1898,7 @@ fn execute_recv_channel_ready_below_minimum_depth_is_noop() {
     assert!(state.is_funding_outpoint_valid);
     assert!(!state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(!state.counterparty_per_commitment_points.contains_key(&1));
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -1608,14 +1912,13 @@ fn execute_recv_channel_ready_at_minimum_depth_records_point() {
     fx.run(&recv_channel_ready_program(6));
     assert_eq!(fx.bitcoin().mined_private_mempool, Vec::<String>::new());
 
-    // The `channel_ready` was consumed and the target's next per-commitment
-    // point is now recorded.
+    // The `channel_ready` was consumed and the target's per-commitment point
+    // for commitment number 1 is now recorded.
     let state = fx.channel_state(&funding_channel_id());
     assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
+        state.counterparty_per_commitment_points.get(&1),
+        Some(&target_pcp)
     );
-    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
     assert_eq!(fx.queued_len(), 0);
 }
 
@@ -1645,8 +1948,7 @@ fn execute_recv_channel_ready_funding_mined_prematurely_is_noop() {
     assert!(state.is_funding_outpoint_valid);
     assert!(state.was_funding_mined_prematurely);
     assert!(!state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(!state.counterparty_per_commitment_points.contains_key(&1));
     assert_eq!(fx.queued_len(), 1);
 }
 
@@ -1679,8 +1981,7 @@ fn execute_recv_channel_ready_invalid_signature_is_noop() {
     assert!(state.is_funding_outpoint_valid);
     assert!(!state.was_funding_mined_prematurely);
     assert!(state.sent_invalid_signature);
-    assert!(state.next_counterparty_per_commitment_point().is_none());
-    assert!(state.received_channel_ready_point.is_none());
+    assert!(!state.counterparty_per_commitment_points.contains_key(&1));
     assert_eq!(fx.queued_len(), 2);
 }
 
@@ -1704,10 +2005,9 @@ fn execute_recv_channel_ready_resend_with_new_alias() {
 
     let state = fx.channel_state(&funding_channel_id());
     assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
+        state.counterparty_per_commitment_points.get(&1),
+        Some(&target_pcp)
     );
-    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
     assert_eq!(fx.queued_len(), 0);
     assert_eq!(fx.channel_states().len(), 2);
 }
@@ -1821,14 +2121,13 @@ fn execute_recv_channel_ready_already_recorded_is_noop() {
     // a no-op.
     fx.run(&b.build());
 
-    // The `channel_ready` was consumed and the target's next per-commitment
-    // point is now recorded.
+    // The `channel_ready` was consumed and the target's per-commitment point
+    // for commitment number 1 is now recorded.
     let state = fx.channel_state(&funding_channel_id());
     assert_eq!(
-        *state.next_counterparty_per_commitment_point(),
-        Some(target_pcp)
+        state.counterparty_per_commitment_points.get(&1),
+        Some(&target_pcp)
     );
-    assert_eq!(state.received_channel_ready_point, Some(target_pcp));
     assert!(state.funding_signed_received);
     assert_eq!(fx.queued_len(), 0);
 }
@@ -2029,6 +2328,25 @@ fn execute_recv_channel_ready_rejects_reused_our_channel_ready_pubkey() {
     assert!(reason.contains(&format!(
         "second_per_commitment_point {reused} reuses our key from instruction {sent_channel_ready}"
     )));
+}
+
+#[test]
+fn execute_recv_implicit_revoke_and_ack_unknown_channel() {
+    // No channel is tracked, so a `revoke_and_ack` received while waiting for
+    // `accept_channel` is a violation.
+    let err = Fixture::new()
+        .queue(&revoke_and_ack_reply(
+            sample_secret_key(1),
+            sample_pubkey(2),
+        ))
+        .queue(&Message::AcceptChannel(sample_accept_channel()))
+        .run_err(&negotiate_channel_program(&announced_open_channel()));
+
+    let ExecuteError::Violation(Violation::InvalidRevokeAndAck(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
 }
 
 // -- extract_accept_channel_field tests --

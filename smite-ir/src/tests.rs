@@ -573,7 +573,7 @@ fn display_send_and_recv_channel_ready_program() {
 }
 
 #[test]
-fn display_send_update_add_htlc_program() {
+fn display_send_update_add_htlc_and_commitment_signed_program() {
     let instructions = vec![
         Instruction {
             operation: Operation::LoadChannelId([0xcd; 32]),
@@ -627,6 +627,10 @@ fn display_send_update_add_htlc_program() {
             operation: Operation::SendUpdateAddHtlc,
             inputs: vec![0, 1, 2, 10, 4, 5, 6, 11],
         },
+        Instruction {
+            operation: Operation::SendCommitmentSigned,
+            inputs: vec![0],
+        },
     ];
 
     let program = Program { instructions };
@@ -652,6 +656,7 @@ fn display_send_update_add_htlc_program() {
         "v10 = ExtractPaymentHash(v9)".into(),
         "v11 = ExtractPaymentSecret(v9)".into(),
         "SendUpdateAddHtlc(v0, v1, v2, v10, v4, v5, v6, v11)".into(),
+        "SendCommitmentSigned(v0)".into(),
     ];
     assert_eq!(lines.len(), expected.len(), "line count mismatch");
     for (i, (got, want)) in lines.iter().zip(expected.iter()).enumerate() {
