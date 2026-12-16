@@ -75,6 +75,20 @@ pub struct OpenChannel2Tlvs {
 }
 
 impl OpenChannel2 {
+    /// Returns the channel initiator's pubkeys in wire order.
+    #[must_use]
+    pub fn pubkeys(&self) -> [PublicKey; 7] {
+        [
+            self.funding_pubkey,
+            self.revocation_basepoint,
+            self.payment_basepoint,
+            self.delayed_payment_basepoint,
+            self.htlc_basepoint,
+            self.first_per_commitment_point,
+            self.second_per_commitment_point,
+        ]
+    }
+
     /// Encodes to wire format (without message type prefix).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -257,6 +271,18 @@ mod tests {
         let encoded = original.encode();
         let decoded = OpenChannel2::decode(&encoded).unwrap();
         assert_eq!(original, decoded);
+    }
+
+    #[test]
+    fn pubkeys_in_wire_order() {
+        let open = sample_open_channel2(None);
+        let encoded = open.encode();
+        let end = FIRST_PUBKEY_OFFSET + 7 * PUBLIC_KEY_SIZE;
+        let on_wire: Vec<PublicKey> = encoded[FIRST_PUBKEY_OFFSET..end]
+            .chunks(PUBLIC_KEY_SIZE)
+            .map(|bytes| PublicKey::from_slice(bytes).unwrap())
+            .collect();
+        assert_eq!(open.pubkeys().to_vec(), on_wire);
     }
 
     #[test]

@@ -17,7 +17,9 @@ use mutators::{
     GeneratorInsertionMutator, InputSwapMutator, InstructionDeleteMutator,
     InstructionReorderMutator, OperationParamMutator,
 };
-use operation::{AcceptChannelField, ExtractField, InvoiceField, ShutdownScriptVariant};
+use operation::{
+    AcceptChannel2Field, AcceptChannelField, ExtractField, InvoiceField, ShutdownScriptVariant,
+};
 
 /// Helper to build a private key with a single distinguishing byte.
 fn key(byte: u8) -> [u8; 32] {
@@ -878,6 +880,45 @@ fn derive_v2_channel_id_operations() {
     assert_eq!(op.to_string(), "DeriveChannelIdV2");
 }
 
+#[test]
+fn open_channel2_operations() {
+    let op = Operation::BuildOpenChannel2 {
+        require_confirmed_inputs: true,
+    };
+    assert_eq!(op.input_types().len(), 21);
+    assert_eq!(op.output_type(), Some(VariableType::OpenChannel2Message));
+    assert!(op.is_param_mutable());
+    assert!(op.is_pure());
+    assert_eq!(
+        op.to_string(),
+        "BuildOpenChannel2{require_confirmed_inputs=true}"
+    );
+
+    let op = Operation::SendOpenChannel2;
+    assert_eq!(op.input_types(), vec![VariableType::OpenChannel2Message]);
+    assert_eq!(op.output_type(), Some(VariableType::SentOpenChannel2));
+    assert!(op.has_side_effects());
+    assert!(op.depends_only_on_inputs());
+
+    let op = Operation::RecvAcceptChannel2;
+    assert_eq!(op.input_types(), vec![VariableType::SentOpenChannel2]);
+    assert_eq!(op.output_type(), Some(VariableType::AcceptChannel2));
+    assert!(op.has_side_effects());
+    // Reads whatever the target sends.
+    assert!(!op.depends_only_on_inputs());
+    assert!(VariableType::SentOpenChannel2.is_affine());
+
+    let op = Operation::ExtractAcceptChannel2(AcceptChannel2Field::SecondPerCommitmentPoint);
+    assert_eq!(op.input_types(), vec![VariableType::AcceptChannel2]);
+    assert_eq!(op.output_type(), Some(VariableType::Point));
+    assert!(op.is_param_mutable());
+    assert!(op.is_pure());
+    assert_eq!(
+        op.to_string(),
+        "ExtractAcceptChannel2SecondPerCommitmentPoint"
+    );
+}
+
 fn create_and_broadcast_tx_instructions() -> Vec<Instruction> {
     vec![
         Instruction {
@@ -1058,6 +1099,49 @@ fn invoice_field_all_is_complete() {
         }
     };
     assert_eq!(InvoiceField::ALL.len(), variant_count(InvoiceField::ALL[0]));
+}
+
+// Same as `accept_channel_field_all_is_complete`, for `AcceptChannel2Field`.
+#[test]
+fn accept_channel2_field_all_is_complete() {
+    let variant_count = |f: AcceptChannel2Field| -> usize {
+        match f {
+            AcceptChannel2Field::TemporaryChannelId
+            | AcceptChannel2Field::FundingSatoshis
+            | AcceptChannel2Field::DustLimitSatoshis
+            | AcceptChannel2Field::MaxHtlcValueInFlightMsat
+            | AcceptChannel2Field::HtlcMinimumMsat
+            | AcceptChannel2Field::MinimumDepth
+            | AcceptChannel2Field::ToSelfDelay
+            | AcceptChannel2Field::MaxAcceptedHtlcs
+            | AcceptChannel2Field::FundingPubkey
+            | AcceptChannel2Field::RevocationBasepoint
+            | AcceptChannel2Field::PaymentBasepoint
+            | AcceptChannel2Field::DelayedPaymentBasepoint
+            | AcceptChannel2Field::HtlcBasepoint
+            | AcceptChannel2Field::FirstPerCommitmentPoint
+            | AcceptChannel2Field::SecondPerCommitmentPoint
+            | AcceptChannel2Field::UpfrontShutdownScript
+            | AcceptChannel2Field::ChannelType => 17,
+        }
+    };
+    assert_eq!(
+        AcceptChannel2Field::ALL.len(),
+        variant_count(AcceptChannel2Field::ALL[0]),
+    );
+}
+
+// Every `accept_channel2` field must be reachable by the builder through
+// `RecvAcceptChannel2`, with the type its extraction produces.
+#[test]
+fn recv_accept_channel2_exposes_every_field() {
+    let extractable = Operation::RecvAcceptChannel2.extractable_fields();
+
+    let expected: Vec<_> = AcceptChannel2Field::ALL
+        .iter()
+        .map(|&f| (Operation::ExtractAcceptChannel2(f), f.output_type()))
+        .collect();
+    assert_eq!(extractable, expected);
 }
 
 // Ensure AnyGenerator and AnyGenerator::ALL stay in sync. The exhaustive
@@ -2575,6 +2659,65 @@ fn param_mutator_preserves_extract_field_type() {
                 field.output_type(),
             );
         }
+    }
+}
+
+#[test]
+fn param_mutator_preserves_extract_accept_channel2_field_type() {
+    let mut instructions = vec![Instruction {
+        operation: Operation::RecvAcceptChannel2,
+        inputs: vec![],
+    }];
+    for &field in AcceptChannel2Field::ALL {
+        instructions.push(Instruction {
+            operation: Operation::ExtractAcceptChannel2(field),
+            inputs: vec![0],
+        });
+    }
+    let mut program = Program { instructions };
+
+    let mutator = OperationParamMutator;
+    let mut rng = SmallRng::seed_from_u64(0);
+
+    for _ in 0..100 {
+        mutator.mutate(&mut program, &mut rng);
+
+        for (instruction, &original) in program.instructions[1..]
+            .iter()
+            .zip(AcceptChannel2Field::ALL)
+        {
+            let Operation::ExtractAcceptChannel2(field) = instruction.operation else {
+                panic!(
+                    "expected ExtractAcceptChannel2, got {:?}",
+                    instruction.operation
+                );
+            };
+            assert_eq!(field.output_type(), original.output_type());
+        }
+    }
+}
+
+#[test]
+fn param_mutator_toggles_require_confirmed_inputs() {
+    // The only mutable operation, so every mutation lands on it.
+    let mut program = Program {
+        instructions: vec![Instruction {
+            operation: Operation::BuildOpenChannel2 {
+                require_confirmed_inputs: false,
+            },
+            inputs: vec![],
+        }],
+    };
+    let mut rng = SmallRng::seed_from_u64(0);
+
+    for expected in [true, false] {
+        assert!(OperationParamMutator.mutate(&mut program, &mut rng));
+        assert_eq!(
+            program.instructions[0].operation,
+            Operation::BuildOpenChannel2 {
+                require_confirmed_inputs: expected,
+            },
+        );
     }
 }
 

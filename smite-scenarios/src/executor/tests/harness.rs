@@ -3,8 +3,11 @@
 use crate::executor::*;
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::{Amount, Transaction};
-use smite::bolt::{AcceptChannelTlvs, ChannelTypeVariant, FromMessage, REGTEST_CHAIN_HASH};
+use smite::bolt::{
+    AcceptChannel2Tlvs, AcceptChannelTlvs, ChannelTypeVariant, FromMessage, REGTEST_CHAIN_HASH,
+};
 use smite::onion::{OnionPacket, Peeled, peel};
+use smite::pending_channel::PendingChannelV2;
 use std::collections::VecDeque;
 use std::str::FromStr;
 
@@ -257,6 +260,14 @@ impl Fixture {
             .expect("negotiation recorded")
     }
 
+    /// Returns the v2 negotiation recorded for `id`.
+    pub fn negotiation_v2(&self, id: &TemporaryChannelId) -> &PendingChannelV2 {
+        self.executor
+            .negotiations_v2
+            .get(id)
+            .expect("v2 negotiation recorded")
+    }
+
     /// Returns the channel state recorded for `id`.
     pub fn channel_state(&self, id: &ChannelId) -> &ChannelState {
         self.executor
@@ -459,6 +470,90 @@ impl SampleOpenChannel {
 /// carrying the target's pubkey in every pubkey field.
 pub fn announced_open_channel() -> SampleOpenChannel {
     SampleOpenChannel::new(PointSource::TargetContext)
+}
+
+// -- Sample open_channel2 --
+
+/// The private keys of the pubkeys in `sample_open_channel2`, in wire order.
+pub const OPEN_CHANNEL2_SECRETS: [[u8; 32]; 7] = [
+    [0x11; 32], // funding_pubkey
+    [0x22; 32], // revocation_basepoint
+    [0x33; 32], // payment_basepoint
+    [0x44; 32], // delayed_payment_basepoint
+    [0x55; 32], // htlc_basepoint
+    [0x66; 32], // first_per_commitment_point
+    [0x77; 32], // second_per_commitment_point
+];
+
+/// The `open_channel2` the v2 tests send. Its pubkeys derive from
+/// [`OPEN_CHANNEL2_SECRETS`] and its `temporary_channel_id` from its revocation
+/// basepoint, as BOLT 2 requires.
+pub fn sample_open_channel2() -> OpenChannel2 {
+    let [
+        funding_pubkey,
+        revocation_basepoint,
+        payment_basepoint,
+        delayed_payment_basepoint,
+        htlc_basepoint,
+        first_per_commitment_point,
+        second_per_commitment_point,
+    ] = OPEN_CHANNEL2_SECRETS.map(|sk| PointSource::Secret(sk).pubkey());
+    OpenChannel2 {
+        chain_hash: sample_context().chain_hash,
+        temporary_channel_id: ChannelId::v2_temporary_from_revocation_basepoint(
+            &revocation_basepoint,
+        ),
+        funding_feerate_perkw: 253,
+        commitment_feerate_perkw: 2500,
+        funding_satoshis: 200_000,
+        dust_limit_satoshis: 546,
+        max_htlc_value_in_flight_msat: 100_000_000,
+        htlc_minimum_msat: 1_000,
+        to_self_delay: 144,
+        max_accepted_htlcs: 483,
+        locktime: 120,
+        funding_pubkey,
+        revocation_basepoint,
+        payment_basepoint,
+        delayed_payment_basepoint,
+        htlc_basepoint,
+        first_per_commitment_point,
+        second_per_commitment_point,
+        channel_flags: 0,
+        tlvs: OpenChannel2Tlvs {
+            upfront_shutdown_script: Some(vec![]),
+            channel_type: Some(ChannelTypeVariant::Anchors.encode()),
+            require_confirmed_inputs: false,
+        },
+    }
+}
+
+/// The target's reply to `sample_open_channel2`.
+pub fn sample_accept_channel2() -> AcceptChannel2 {
+    AcceptChannel2 {
+        temporary_channel_id: sample_open_channel2().temporary_channel_id,
+        // The acceptor contributes nothing, as CLN and Eclair do unless
+        // configured to provide liquidity.
+        funding_satoshis: 0,
+        dust_limit_satoshis: 546,
+        max_htlc_value_in_flight_msat: 100_000_000,
+        htlc_minimum_msat: 1_000,
+        minimum_depth: 6,
+        to_self_delay: 144,
+        max_accepted_htlcs: 483,
+        funding_pubkey: sample_pubkey(11),
+        revocation_basepoint: sample_pubkey(12),
+        payment_basepoint: sample_pubkey(13),
+        delayed_payment_basepoint: sample_pubkey(14),
+        htlc_basepoint: sample_pubkey(15),
+        first_per_commitment_point: sample_pubkey(16),
+        second_per_commitment_point: sample_pubkey(17),
+        tlvs: AcceptChannel2Tlvs {
+            upfront_shutdown_script: Some(vec![0xde, 0xad]),
+            channel_type: Some(ChannelTypeVariant::Anchors.encode()),
+            require_confirmed_inputs: false,
+        },
+    }
 }
 
 // -- Sample update_add_htlc --

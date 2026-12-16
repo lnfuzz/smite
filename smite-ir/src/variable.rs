@@ -4,7 +4,9 @@
 //! The serialized program stores data only in [`Operation`] literals.
 
 use bitcoin::secp256k1::PublicKey;
-use smite::bolt::{AcceptChannel, ChannelId, OpenChannel, ShortChannelId};
+use smite::bolt::{
+    AcceptChannel, AcceptChannel2, ChannelId, OpenChannel, OpenChannel2, ShortChannelId,
+};
 use smite::channel_tx::FundingTransaction;
 use smite::invoice::Invoice;
 
@@ -56,6 +58,10 @@ pub enum Variable {
     OpenChannelMessage(OpenChannel),
     /// Parsed `accept_channel` response.
     AcceptChannel(AcceptChannel),
+    /// BOLT `open_channel2` message, ready to send.
+    OpenChannel2Message(OpenChannel2),
+    /// Parsed `accept_channel2` response.
+    AcceptChannel2(AcceptChannel2),
     /// Constructed funding transaction with funding output index.
     FundingTransaction(FundingTransaction),
     /// Decoded BOLT 11 invoice created by the target.
@@ -64,6 +70,8 @@ pub enum Variable {
     // Affine (single-use) variables
     /// `open_channel` has been sent, so `accept_channel` may now be received.
     SentOpenChannel,
+    /// `open_channel2` has been sent, so `accept_channel2` may now be received.
+    SentOpenChannel2,
     /// `funding_created` has been sent, so `funding_signed` may now be received.
     SentFundingCreated,
 }
@@ -92,9 +100,12 @@ impl Variable {
             Self::Message(_) => VariableType::Message,
             Self::OpenChannelMessage(_) => VariableType::OpenChannelMessage,
             Self::AcceptChannel(_) => VariableType::AcceptChannel,
+            Self::OpenChannel2Message(_) => VariableType::OpenChannel2Message,
+            Self::AcceptChannel2(_) => VariableType::AcceptChannel2,
             Self::FundingTransaction(_) => VariableType::FundingTransaction,
             Self::Invoice(_) => VariableType::Invoice,
             Self::SentOpenChannel => VariableType::SentOpenChannel,
+            Self::SentOpenChannel2 => VariableType::SentOpenChannel2,
             Self::SentFundingCreated => VariableType::SentFundingCreated,
         }
     }
@@ -123,9 +134,12 @@ pub enum VariableType {
     Message,
     OpenChannelMessage,
     AcceptChannel,
+    OpenChannel2Message,
+    AcceptChannel2,
     FundingTransaction,
     Invoice,
     SentOpenChannel,
+    SentOpenChannel2,
     SentFundingCreated,
 }
 
@@ -133,7 +147,7 @@ impl VariableType {
     #[must_use]
     pub fn is_affine(&self) -> bool {
         match self {
-            Self::SentOpenChannel | Self::SentFundingCreated => true,
+            Self::SentOpenChannel | Self::SentOpenChannel2 | Self::SentFundingCreated => true,
 
             Self::Bytes
             | Self::ChainHash
@@ -153,6 +167,8 @@ impl VariableType {
             | Self::Message
             | Self::OpenChannelMessage
             | Self::AcceptChannel
+            | Self::OpenChannel2Message
+            | Self::AcceptChannel2
             | Self::ShortChannelId
             | Self::FundingTransaction
             | Self::Invoice => false,
