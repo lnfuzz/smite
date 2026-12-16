@@ -47,8 +47,18 @@ if ! docker cp "$CONTAINER:/bedrock-init" - > /dev/null 2>&1; then
     exit 1
 fi
 
+# The guest's clock counts its instructions and its RNG seed is fixed, but the
+# kernel spends a different number of instructions decompressing and unpacking
+# different initramfs bytes, which moves every later clock reading, timer
+# interrupt and thread switch: a crash input found with one build may not crash
+# with another. docker create stamps the entries it adds with the current time,
+# so clamp mtimes to the image's creation time and keep gzip's header free of
+# names and times.
+EPOCH=$(date -d "$(docker image inspect -f '{{.Created}}' "$DOCKER_IMAGE")" +%s)
+
 mkdir -p "$SHAREDIR"
-docker export "$CONTAINER" | "$(dirname "$0")/tar2cpio.py" | gzip -1 > "$SHAREDIR/initramfs.cpio.gz"
+docker export "$CONTAINER" | SOURCE_DATE_EPOCH="$EPOCH" "$(dirname "$0")/tar2cpio.py" \
+    | gzip -1 -n > "$SHAREDIR/initramfs.cpio.gz"
 cat > "$SHAREDIR/bedrock.json" << EOF
 {
   "vmlinux": "$(realpath "$VMLINUX")",

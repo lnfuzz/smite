@@ -9,13 +9,26 @@ like Ubuntu's, whose /usr/bin/env is a hard link to a coreutils multicall binary
 The kernel's initramfs unpacker links an entry to an earlier one with the same
 inode when nlink >= 2. A streamed tar doesn't say which files will be linked
 later, so every regular file gets nlink = 2.
+
+With SOURCE_DATE_EPOCH set, mtimes are clamped to it, so that every export of
+one image gives a byte-identical archive.
 """
 
+import os
 import stat
 import sys
 import tarfile
 
 CHUNK = 1 << 20
+CLAMP_MTIME = os.environ.get("SOURCE_DATE_EPOCH")
+CLAMP_MTIME = int(CLAMP_MTIME) if CLAMP_MTIME else None
+
+
+def mtime(member):
+    if member is None:
+        return 0
+    seconds = int(member.mtime)
+    return seconds if CLAMP_MTIME is None else min(seconds, CLAMP_MTIME)
 
 
 def pad(out, length):
@@ -30,7 +43,7 @@ def write_header(out, name, ino, mode, member, nlink, size, rdev=(0, 0)):
         member.uid if member else 0,
         member.gid if member else 0,
         nlink,
-        int(member.mtime) & 0xFFFFFFFF if member else 0,
+        mtime(member) & 0xFFFFFFFF,
         size,
         0,
         0,
