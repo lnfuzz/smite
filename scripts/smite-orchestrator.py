@@ -4,7 +4,11 @@ Smite Fuzzing Campaign Orchestrator
 
 This script automates the execution of parallel fuzzing trials across multiple targets
 for rigorous A/B coverage evaluation. It queues jobs, maps cores to trials for strict
-CPU isolation via `taskset`, and launches `afl-fuzz` against Nyx sharedirs.
+CPU isolation via `taskset`, and launches `afl-fuzz` against Nyx sharedirs, or against
+bedrock sharedirs with `--bedrock-vmlinux` (AFL++'s Nyx mode then loads smite's bedrock
+`libnyx.so` through `AFL_PATH`). Nyx and bedrock can't share a host's VT-x, so compare
+them by running each hypervisor as its own label, one after the other, into the same
+`--out-dir`.
 
 `smitebot` is used for one-time setup steps (`smitebot build` to build Docker workload
 images, and `smitebot doctor` to validate the host). Similar to `smitebot start`, this
@@ -107,6 +111,25 @@ from rich.table import Table
 # ────────────────────────────  CONFIGURATION  ────────────────────────────
 
 
+def bedrock_memory_mb(target: str) -> int:
+    """Guest memory per trial, as smitebot's `BedrockConfig::default_memory_mb`."""
+    return 8192 if target == "eclair" else 4096
+
+
+def mem_available_mb() -> Optional[int]:
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+    except OSError:
+        return None
+    for line in meminfo.splitlines():
+        if line.startswith("MemAvailable:"):
+            try:
+                return int(line.split()[1]) // 1024
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
 def testcache_size_mb() -> Optional[int]:
     """Suggested AFL_TESTCACHE_SIZE (MB) from available RAM.
 
@@ -150,6 +173,8 @@ class TrialConfig:
     exec_timeout: int
     hang_timeout: int
     seed_dir: Path
+    bedrock_vmlinux: Optional[Path]
+    """bedrock's guest kernel when trials run under bedrock; None under Nyx."""
 
     @property
     def task_name(self) -> str:
@@ -167,7 +192,7 @@ class TrialConfig:
 
     @property
     def sharedir(self) -> Path:
-        """Nyx snapshot working directory created uniquely for this trial."""
+        """Nyx or bedrock sharedir created uniquely for this trial."""
         return self.trial_dir / "sharedir"
 
     @property
@@ -227,6 +252,11 @@ class TrialConfig:
         testcache = testcache_size_mb()
         if testcache:
             env["AFL_TESTCACHE_SIZE"] = str(testcache)
+
+        # Matches smitebot's CampaignConfig::afl_path(): AFL++ loads smite's
+        # bedrock libnyx.so from here instead of its own.
+        if self.bedrock_vmlinux:
+            env["AFL_PATH"] = str(self.smite_dir / "target" / "release")
 
         # Matches smitebot's ir_mutator_envs(): only for scenarios starting with "ir".
         if self.scenario.startswith("ir"):
@@ -456,7 +486,7 @@ class EnvironmentManager:
     (config, target) pair, and (if needed) the IR mutator build."""
 
     @staticmethod
-    def validate(afl_dir: Path, smite_dirs: dict, console: Console):
+    def validate(afl_dir: Path, smite_dirs: dict, bedrock: bool, console: Console):
         """Abort early if `smitebot` is missing or its own doctor checks fail."""
         if not shutil.which("smitebot"):
             sys.exit(
@@ -474,7 +504,8 @@ class EnvironmentManager:
                     "--smite-dir",
                     str(smite_dir),
                     "--json",
-                ],
+                ]
+                + (["--bedrock"] if bedrock else []),
                 capture_output=True,
                 text=True,
             )
@@ -494,13 +525,21 @@ class EnvironmentManager:
                 )
 
     @staticmethod
-    def validate_paths(afl_dir: Path, smite_dirs: dict, console: Console):
+    def validate_paths(
+        afl_dir: Path,
+        smite_dirs: dict,
+        bedrock_vmlinux: Optional[Path],
+        console: Console,
+    ):
         """Check the required execution files so a missing one fails fast instead of mid-campaign."""
         required = {
             "afl-fuzz binary": afl_dir / "afl-fuzz",
         }
+        script = "setup-bedrock.sh" if bedrock_vmlinux else "setup-nyx.sh"
         for label, smite_dir in smite_dirs.items():
-            required[f"setup-nyx.sh ({label})"] = smite_dir / "scripts" / "setup-nyx.sh"
+            required[f"{script} ({label})"] = smite_dir / "scripts" / script
+        if bedrock_vmlinux:
+            required["bedrock guest kernel"] = bedrock_vmlinux
 
         missing = {name: p for name, p in required.items() if not p.exists()}
         if missing:
@@ -542,23 +581,42 @@ class EnvironmentManager:
                 subprocess.run(["docker", "tag", default_tag, isolated_tag], check=True)
 
     @staticmethod
-    def build_ir_mutator(smite_dirs: dict, console: Console):
-        """Builds the smite-ir-mutator shared library in release mode once, up front,
-        if the scenario needs it (similar to how `smitebot start` does it)."""
+    def build_host_libraries(
+        smite_dirs: dict, scenario: str, bedrock: bool, console: Console
+    ):
+        """Builds the libraries afl-fuzz loads, once, up front (as `smitebot start`
+        does): the IR custom mutator for IR scenarios, and bedrock's libnyx.so
+        under bedrock."""
+        packages = []
+        if scenario.startswith("ir"):
+            packages.append("smite-ir-mutator")
+        if bedrock:
+            packages.append("smite-bedrock-libnyx")
+        if not packages:
+            return
+        args = ["cargo", "build", "--release"]
+        for package in packages:
+            args += ["-p", package]
         for label, smite_dir in smite_dirs.items():
             console.print(
-                f"[bold cyan]Building smite-ir-mutator (release) for '{label}'...[/]"
+                f"[bold cyan]Building {', '.join(packages)} (release) for '{label}'...[/]"
             )
-            if (
-                subprocess.run(
-                    ["cargo", "build", "--release", "-p", "smite-ir-mutator"],
-                    cwd=smite_dir,
-                ).returncode
-                != 0
-            ):
+            if subprocess.run(args, cwd=smite_dir).returncode != 0:
                 sys.exit(
-                    f"[bold red]cargo build for smite-ir-mutator FAILED in {smite_dir}[/]"
+                    f"[bold red]cargo build of {', '.join(packages)} FAILED in {smite_dir}[/]"
                 )
+
+    @staticmethod
+    def check_bedrock_memory(targets: list[str], cores: list[int]):
+        """bedrock allocates each guest's memory up front and every core runs its
+        own guest, so refuse a campaign that cannot fit them all."""
+        available = mem_available_mb()
+        needed = len(cores) * max(bedrock_memory_mb(t) for t in targets)
+        if available is not None and needed > available:
+            sys.exit(
+                f"ERROR: {len(cores)} cores need {needed} MB of bedrock guest memory "
+                f"but only {available} MB is available; use fewer cores."
+            )
 
 
 # ────────────────────────────  TRIAL RUNNER  ────────────────────────────
@@ -612,25 +670,33 @@ class TrialRunner:
         self.ensure_sharedir()
 
     def ensure_sharedir(self):
-        """Run `setup-nyx.sh` to create this trial's fresh Nyx sharedir."""
+        """Run `setup-nyx.sh`, or `setup-bedrock.sh` under bedrock, to create this
+        trial's fresh sharedir."""
         self.state.update_worker(
-            self.cfg.core, status="Setting up Nyx sharedir...", color="cyan"
+            self.cfg.core, status="Setting up sharedir...", color="cyan"
         )
-        script = self.cfg.smite_dir / "scripts" / "setup-nyx.sh"
+        scripts = self.cfg.smite_dir / "scripts"
+        env = os.environ.copy()
+        if self.cfg.bedrock_vmlinux:
+            cmd = [
+                str(scripts / "setup-bedrock.sh"),
+                str(self.cfg.sharedir),
+                self.cfg.image_tag,
+                str(self.cfg.bedrock_vmlinux),
+            ]
+            env["BEDROCK_MEM_MB"] = str(bedrock_memory_mb(self.cfg.target))
+        else:
+            cmd = [
+                str(scripts / "setup-nyx.sh"),
+                str(self.cfg.sharedir),
+                self.cfg.image_tag,
+                str(self.cfg.afl_dir),
+            ]
         with self.state.sharedir_lock:
-            result = subprocess.run(
-                [
-                    str(script),
-                    str(self.cfg.sharedir),
-                    self.cfg.image_tag,
-                    str(self.cfg.afl_dir),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if result.returncode != 0:
             raise RuntimeError(
-                f"setup-nyx.sh failed (code {result.returncode}): "
+                f"{Path(cmd[0]).name} failed (code {result.returncode}): "
                 f"{(result.stderr or result.stdout).strip()[:300]}"
             )
 
@@ -846,6 +912,7 @@ def worker_thread(core: int, work: Queue, args, state: CampaignState, smite_dirs
             exec_timeout=args.exec_timeout,
             hang_timeout=args.hang_timeout,
             seed_dir=args.seed_dir,
+            bedrock_vmlinux=args.bedrock_vmlinux,
         )
 
         runner = TrialRunner(config, state)
@@ -926,6 +993,11 @@ def parse_args():
         help="AFL++ hang timeout in ms (AFL_HANG_TMOUT)",
     )
     p.add_argument("--seed-dir", type=Path)
+    p.add_argument(
+        "--bedrock-vmlinux",
+        type=Path,
+        help="Run every trial under bedrock instead of Nyx, with this guest kernel.",
+    )
 
     args = p.parse_args()
 
@@ -933,6 +1005,8 @@ def parse_args():
     args.afl_dir = args.afl_dir.resolve()
     if args.seed_dir:
         args.seed_dir = args.seed_dir.resolve()
+    if args.bedrock_vmlinux:
+        args.bedrock_vmlinux = args.bedrock_vmlinux.resolve()
 
     return args
 
@@ -958,16 +1032,22 @@ def main():
 
     save_commit_metadata(args.out_dir, smite_dirs, console)
 
-    EnvironmentManager.validate(args.afl_dir, smite_dirs, console)
-    EnvironmentManager.validate_paths(args.afl_dir, smite_dirs, console)
+    bedrock = args.bedrock_vmlinux is not None
+    EnvironmentManager.validate(args.afl_dir, smite_dirs, bedrock, console)
+    EnvironmentManager.validate_paths(
+        args.afl_dir, smite_dirs, args.bedrock_vmlinux, console
+    )
 
     targets = [t.strip() for t in args.targets.split(",")]
     cores = [int(c) for c in args.cores.split(",")]
+    if bedrock:
+        EnvironmentManager.check_bedrock_memory(targets, cores)
 
     EnvironmentManager.build_docker_images(targets, args.scenario, smite_dirs, console)
 
-    if args.scenario.startswith("ir"):
-        EnvironmentManager.build_ir_mutator(smite_dirs, console)
+    EnvironmentManager.build_host_libraries(
+        smite_dirs, args.scenario, bedrock, console
+    )
 
     state = CampaignState(labels, cores)
 
