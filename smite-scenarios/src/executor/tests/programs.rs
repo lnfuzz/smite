@@ -14,6 +14,7 @@ use super::harness::{
 use crate::executor::*;
 use smite_ir::Instruction;
 use smite_ir::builder::ProgramBuilder;
+use smite_ir::operation::ShutdownScriptVariant;
 
 // -- open_channel --
 
@@ -348,6 +349,43 @@ pub fn establish_channel(b: &mut ProgramBuilder, confirmations: u8) -> FundedCha
 pub fn recv_channel_ready_program(confirmations: u8) -> Program {
     let mut b = ProgramBuilder::new();
     establish_channel(&mut b, confirmations);
+
+    b.build()
+}
+
+/// Sends a `channel_ready` without an alias on the `ChannelId` variable
+/// `channel_id`.
+pub fn send_channel_ready(b: &mut ProgramBuilder, channel_id: usize) {
+    let privkey = b.append(Operation::LoadPrivateKey([0x07; 32]), &[]);
+    let point = b.append(Operation::DerivePoint, &[privkey]);
+    let alias = b.append(Operation::LoadShortChannelId(0), &[]);
+    b.append(
+        Operation::SendChannelReady {
+            include_alias: false,
+        },
+        &[channel_id, point, alias],
+    );
+}
+
+// -- shutdown --
+
+/// Sends a `shutdown` carrying `script` on the `ChannelId` variable
+/// `channel_id`.
+pub fn send_shutdown(b: &mut ProgramBuilder, channel_id: usize, script: ShutdownScriptVariant) {
+    let scriptpubkey = b.append(Operation::LoadShutdownScript(script), &[]);
+    b.append(Operation::SendShutdown, &[channel_id, scriptpubkey]);
+}
+
+/// A program that establishes the funding flow's channel, sends our
+/// `channel_ready` and a `shutdown` for `channel_id` carrying `script`, and
+/// receives the target's `shutdown`.
+pub fn recv_shutdown_program(channel_id: ChannelId, script: ShutdownScriptVariant) -> Program {
+    let mut b = ProgramBuilder::new();
+    let funded = establish_channel(&mut b, 6);
+    send_channel_ready(&mut b, funded.channel_id);
+    let channel_id_var = b.append(Operation::LoadChannelId(channel_id.0), &[]);
+    send_shutdown(&mut b, channel_id_var, script);
+    b.append(Operation::RecvShutdown, &[]);
 
     b.build()
 }

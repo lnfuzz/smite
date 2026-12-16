@@ -119,6 +119,7 @@ fn mutate_operation(op: &mut Operation, rng: &mut impl Rng) {
         | Operation::RecvAcceptChannel
         | Operation::RecvFundingSigned
         | Operation::RecvChannelReady
+        | Operation::RecvShutdown
         | Operation::BroadcastTransaction
         | Operation::CreateInvoice
         | Operation::LookupShortChannelId => {
