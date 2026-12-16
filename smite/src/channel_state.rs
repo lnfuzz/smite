@@ -104,6 +104,12 @@ pub struct ChannelState {
     /// Whether a `funding_signed` has already been accepted for this channel.
     /// Any later one means the target re-signed a channel it already funded.
     pub funding_signed_received: bool,
+    /// Whether we sent a `shutdown` after both sides sent `channel_ready`.
+    pub sent_shutdown_after_channel_ready_exchange: bool,
+    /// The `scriptpubkey` of the peer's `shutdown`, once it has sent one. A
+    /// peer that has sent `shutdown` need not reply to another, so its presence
+    /// means no further reply is expected on this channel.
+    pub received_shutdown_script: Option<Vec<u8>>,
 }
 
 impl CommitmentUpdate {
@@ -161,6 +167,8 @@ impl ChannelState {
             was_funding_mined_prematurely,
             sent_invalid_signature,
             funding_signed_received: false,
+            sent_shutdown_after_channel_ready_exchange: false,
+            received_shutdown_script: None,
         }
     }
 
