@@ -1,5 +1,6 @@
 //! Generator for `channel_announcement` gossip message.
 
+use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use rand::{Rng, RngExt};
 
 use super::Generator;
@@ -17,6 +18,9 @@ use crate::{Operation, VariableType};
 /// The announced bitcoin keys are the ones committed to by the funding
 /// output's witness script, so the message can pass the on-chain UTXO
 /// validation that lightning implementations perform.
+///
+/// The announcement's node keys are ordered by their serialized public keys.
+/// Mutators can still produce unsorted announcements by changing the emitted inputs.
 #[derive(Clone, Copy)]
 pub struct ChannelAnnouncementGenerator;
 
@@ -36,8 +40,17 @@ impl Generator for ChannelAnnouncementGenerator {
 
         // Use fresh private keys since channel_announcement validation
         // generally requires distinct keys.
-        let node_sk_1 = builder.generate_fresh(VariableType::PrivateKey, rng);
-        let node_sk_2 = builder.generate_fresh(VariableType::PrivateKey, rng);
+        // BOLT 7 orders the node ids lexicographically in compressed form.
+        let secp = Secp256k1::new();
+        let mut node_sk_bytes: [[u8; 32]; 2] = [rng.random(), rng.random()];
+        node_sk_bytes.sort_by_key(|sk| {
+            SecretKey::from_slice(sk)
+                .expect("valid private key")
+                .public_key(&secp)
+                .serialize()
+        });
+        let node_sk_1 = builder.append(Operation::LoadPrivateKey(node_sk_bytes[0]), &[]);
+        let node_sk_2 = builder.append(Operation::LoadPrivateKey(node_sk_bytes[1]), &[]);
         let bitcoin_sk_1 = builder.generate_fresh(VariableType::PrivateKey, rng);
         let bitcoin_sk_2 = builder.generate_fresh(VariableType::PrivateKey, rng);
 
