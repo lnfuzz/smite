@@ -14,6 +14,12 @@
 #    <output-dir>/replay-problems.txt
 # 3. Merges coverage data and generates an HTML report
 #
+# With ARTIFACTS_DIR set (LND only for now), this script also saves artifacts
+# for each corpus input to $ARTIFACTS_DIR/:
+# - scenario debug log (scenario.log)
+# - target debug log (lnd.log)
+# - target databases (db/)
+#
 set -eu
 
 if [ $# -lt 3 ]; then
@@ -28,6 +34,7 @@ if [ $# -lt 3 ]; then
     echo "Environment variables:"
     echo "  REBUILD=1   Force rebuild of Docker image"
     echo "  PARALLEL=N  Number of parallel jobs (default: number of CPU cores)"
+    echo "  ARTIFACTS_DIR=DIR  Also keep each input's logs and databases (lnd only)"
     exit 1
 fi
 
@@ -89,6 +96,23 @@ fi
 
 echo "Found $INPUT_COUNT input files in corpus"
 
+# Name for an input's coverage directory and log. AFL++ names contain ':' and
+# ',', which break docker's -v syntax and the comma-separated directory list
+# that LND's merge passes to go tool covdata.
+dir_name() {
+    local name="${1//:/_}"
+    echo "${name//,/_}"
+}
+
+# Inputs whose names differ only in ':' and ',' would share a directory.
+DUPLICATES=$(find "$CORPUS_DIR" -maxdepth 1 -type f -printf '%f\n' |
+    while read -r name; do dir_name "$name"; done | sort | uniq -d)
+if [ -n "$DUPLICATES" ]; then
+    echo "Error: inputs share a directory name after replacing ':' and ',':"
+    echo "$DUPLICATES"
+    exit 1
+fi
+
 # If docker runs as root, we need to set the --user flag to ensure the created
 # coverage report is accessible to the current user. For rootless docker, the
 # --user flag is unnecessary and causes permission issues.
@@ -103,6 +127,29 @@ fi
 # libraries extracted from JARs) into /tmp and cannot run them from a noexec
 # mount.
 DOCKER_TMPFS=(--tmpfs /tmp:rw,exec,size=1g)
+
+# Optional per-input artifacts. If enabled, the scenario keeps the target's data
+# directory (SMITE_DATA_DIR), so we can copy the target's logs and databases out
+# after shutdown.
+#
+# ARTIFACT_LOGS and ARTIFACT_DBS are space-separated paths and may contain
+# globs.
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-}"
+ARTIFACT_LOGS=""
+ARTIFACT_DBS=""
+if [ -n "$ARTIFACTS_DIR" ]; then
+    case "$TARGET" in
+        lnd)
+            ARTIFACT_LOGS=/tmp/data/lnd/logs/bitcoin/regtest/lnd.log
+            ARTIFACT_DBS='/tmp/data/lnd/data/graph/regtest/*.db'
+            ;;
+        *)
+            echo "Error: ARTIFACTS_DIR is not supported for $TARGET yet"
+            exit 1
+            ;;
+    esac
+    ARTIFACTS_DIR="$(mkdir -p "$ARTIFACTS_DIR" && cd "$ARTIFACTS_DIR" && pwd)"
+fi
 
 # Build coverage image if needed (use REBUILD=1 to force rebuild)
 if [ "${REBUILD:-}" = "1" ] || ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
@@ -136,8 +183,10 @@ has_coverage() {
     fi
 }
 
-# Runs a single corpus input through the scenario and collects coverage data.
-# The scenario's output goes to logs/input-N.log.
+# Runs a single corpus input through the scenario and collects coverage data
+# in covdata/<name>, where <name> is the input's dir_name. The scenario's
+# output goes to logs/<name>.log. With ARTIFACTS_DIR set, also keeps the
+# input's artifacts in $ARTIFACTS_DIR/<name>.
 #
 # Each input runs once. Replays with non-zero exits or missing coverage data are
 # reported as potential target bugs.
@@ -147,11 +196,37 @@ has_coverage() {
 # each input gets its own coverage subdirectory to avoid filename collisions
 # (CLN produces multiple profraw files per run for its subdaemon processes).
 run_input() {
-    local i="$1"
-    local input_name="$2"
-    local covdir="$OUTPUT_DIR/covdata/input-$i"
-    local log="$OUTPUT_DIR/logs/input-$i.log"
+    local input_name="$1"
+    local name
+    name=$(dir_name "$input_name")
+    local covdir="$OUTPUT_DIR/covdata/$name"
+    local log="$OUTPUT_DIR/logs/$name.log"
+    local artdir="${ARTIFACTS_DIR:+$ARTIFACTS_DIR/$name}"
     local status=0
+
+    local artifact_args=()
+    local cmd=("$SCENARIO_BIN")
+    if [ -n "$artdir" ]; then
+        artifact_args=(-v "$artdir:/artifacts"
+            -e SMITE_DATA_DIR=/tmp/data
+            -e RUST_LOG=debug
+            -e SMITE_TARGET_DEBUG_LOGS=1
+            -e ARTIFACT_LOGS="$ARTIFACT_LOGS"
+            -e ARTIFACT_DBS="$ARTIFACT_DBS")
+        # The container's shell expands the variables. $ARTIFACT_LOGS and
+        # $ARTIFACT_DBS are unquoted on purpose, so that it splits and globs
+        # them. The scenario's exit status is preserved for the problem check.
+        # shellcheck disable=SC2016
+        cmd=(sh -c '
+            "$1"
+            status=$?
+            cp $ARTIFACT_LOGS /artifacts/
+            mkdir /artifacts/db
+            cp $ARTIFACT_DBS /artifacts/db/
+            exit $status' sh "$SCENARIO_BIN")
+        rm -rf "$artdir"
+        mkdir "$artdir"
+    fi
 
     mkdir "$covdir"
     docker run --rm "${DOCKER_USER[@]}" "${DOCKER_TMPFS[@]}" \
@@ -159,8 +234,13 @@ run_input() {
         -v "$covdir:/covdata" \
         -e SMITE_INPUT="/corpus/$input_name" \
         "${COV_ENV[@]}" \
+        "${artifact_args[@]}" \
         "$DOCKER_IMAGE" \
-        "$SCENARIO_BIN" >"$log" 2>&1 || status=$?
+        "${cmd[@]}" >"$log" 2>&1 || status=$?
+
+    if [ -n "$artdir" ]; then
+        cp "$log" "$artdir/scenario.log"
+    fi
 
     local problem=""
     if [ "$status" -ne 0 ]; then
@@ -173,7 +253,7 @@ run_input() {
         # The scenario's first error line says why it failed.
         local reason
         reason=$(grep -m1 '^ERROR' "$log" | sed 's/^ERROR *\[[^]]*\] //')
-        local msg="input-$i ($input_name): $problem${reason:+: $reason}"
+        local msg="$input_name: $problem${reason:+: $reason}"
         echo "Warning: $msg" >&2
         echo "$msg" >> "$PROBLEMS"
     fi
@@ -187,10 +267,11 @@ if [ -z "$FIRST_INPUT" ]; then
     exit 1
 fi
 FIRST_NAME=$(basename "$FIRST_INPUT")
-run_input 0 "$FIRST_NAME"
+FIRST_DIR_NAME=$(dir_name "$FIRST_NAME")
+run_input "$FIRST_NAME"
 
-if ! has_coverage "$OUTPUT_DIR/covdata/input-0"; then
-    echo "Error: First input produced no coverage data (see $OUTPUT_DIR/logs/input-0.log)"
+if ! has_coverage "$OUTPUT_DIR/covdata/$FIRST_DIR_NAME"; then
+    echo "Error: First input produced no coverage data (see $OUTPUT_DIR/logs/$FIRST_DIR_NAME.log)"
     exit 1
 fi
 echo "Smoke test passed"
@@ -210,7 +291,7 @@ for input in "$CORPUS_DIR"/*; do
     fi
 
     # Run in background
-    run_input "$i" "$INPUT_NAME" &
+    run_input "$INPUT_NAME" &
     active_jobs=$((active_jobs + 1))
     i=$((i + 1))
 
