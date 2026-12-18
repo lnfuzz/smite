@@ -2473,6 +2473,135 @@ fn execute_recv_channel_ready_rejects_reused_our_channel_ready_pubkey() {
     )));
 }
 
+// -- channel_update tests --
+
+/// The target's `channel_ready` for the second channel of
+/// [`recv_two_channel_ready_program`].
+fn second_channel_ready_reply() -> Message {
+    Message::ChannelReady(ChannelReady {
+        channel_id: second_funding_channel_id(),
+        second_per_commitment_point: sample_pubkey(8),
+        tlvs: ChannelReadyTlvs::default(),
+    })
+}
+
+#[test]
+fn execute_recv_skips_valid_channel_update_after_channel_ready() {
+    // The target's update for the first channel arrives while we wait for the
+    // second channel's `channel_ready`.
+    let mut fx = recv_two_funding_signed_fixture()
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .queue(&Message::ChannelUpdate(target_channel_update(FUNDING_SCID)))
+        .queue(&second_channel_ready_reply());
+    fx.run(&recv_two_channel_ready_program());
+
+    assert_eq!(fx.queued_len(), 0);
+    assert!(
+        fx.channel_state(&second_funding_channel_id())
+            .received_channel_ready_point
+            .is_some()
+    );
+}
+
+#[test]
+fn execute_recv_skips_channel_update_with_real_scid_before_channel_ready() {
+    // The funding is confirmed but the target's `channel_ready` has not yet
+    // revealed the real short_channel_id.
+    let mut fx = recv_funding_signed_fixture()
+        .queue(&Message::ChannelUpdate(target_channel_update(FUNDING_SCID)))
+        .queue(&channel_ready_reply(sample_pubkey(7)));
+    fx.run(&recv_channel_ready_program(6));
+
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_recv_skips_channel_update_with_our_alias() {
+    let alias = ShortChannelId::from_u64(42);
+    let mut b = ProgramBuilder::new();
+    let channel_id = fund_channel(&mut b).channel_id;
+    b.append(Operation::MineBlocks(6), &[]);
+    let sk = b.append(Operation::LoadPrivateKey([0x42; 32]), &[]);
+    let our_point = b.append(Operation::DerivePoint, &[sk]);
+    let alias_var = b.append(Operation::LoadShortChannelId(alias.as_u64()), &[]);
+    b.append(
+        Operation::SendChannelReady {
+            include_alias: true,
+        },
+        &[channel_id, our_point, alias_var],
+    );
+    b.append(Operation::RecvChannelReady, &[]);
+
+    let mut fx = recv_funding_signed_fixture()
+        .queue(&Message::ChannelUpdate(target_channel_update(alias)))
+        .queue(&channel_ready_reply(sample_pubkey(7)));
+    fx.run(&b.build());
+
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_recv_rejects_channel_update_with_bad_signature() {
+    let mut update = target_channel_update(FUNDING_SCID);
+    // Sign with a key other than the target's node key.
+    update.sign(&sample_secret_key(2));
+
+    let err = recv_funding_signed_fixture()
+        .queue(&Message::ChannelUpdate(update))
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&recv_channel_ready_program(6));
+
+    let ExecuteError::Violation(Violation::InvalidChannelUpdate(scid, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*scid, FUNDING_SCID);
+    assert!(reason.contains("signature is not valid for the target's node_id"));
+}
+
+#[test]
+fn execute_recv_rejects_channel_update_for_unknown_scid() {
+    // Neither the funding's real short_channel_id nor an alias we sent.
+    let unknown = ShortChannelId::new(1, 2, 3);
+    let err = recv_funding_signed_fixture()
+        .queue(&Message::ChannelUpdate(target_channel_update(unknown)))
+        .queue(&channel_ready_reply(sample_pubkey(7)))
+        .run_err(&recv_channel_ready_program(6));
+
+    let ExecuteError::Violation(Violation::InvalidChannelUpdate(scid, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*scid, unknown);
+    assert!(reason.contains(&format!(
+        "short_channel_id {unknown} is neither an alias we sent nor the real short_channel_id of a tracked channel"
+    )));
+}
+
+#[test]
+fn execute_recv_rejects_channel_update_with_target_alias() {
+    // The target names the channel by the alias it sent in its own
+    // `channel_ready`, which BOLT 7 does not allow.
+    let target_alias = ShortChannelId::from_u64(42);
+    let err = recv_two_funding_signed_fixture()
+        .queue(&Message::ChannelReady(ChannelReady {
+            channel_id: funding_channel_id(),
+            second_per_commitment_point: sample_pubkey(7),
+            tlvs: ChannelReadyTlvs {
+                short_channel_id: Some(target_alias),
+            },
+        }))
+        .queue(&Message::ChannelUpdate(target_channel_update(target_alias)))
+        .queue(&second_channel_ready_reply())
+        .run_err(&recv_two_channel_ready_program());
+
+    let ExecuteError::Violation(Violation::InvalidChannelUpdate(scid, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*scid, target_alias);
+    assert!(reason.contains(&format!(
+        "short_channel_id {target_alias} is neither an alias we sent nor the real short_channel_id of a tracked channel"
+    )));
+}
+
 // -- extract_accept_channel_field tests --
 
 // TODO: Once we can actually construct and send accept_channel messages, it

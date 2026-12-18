@@ -22,7 +22,7 @@ use smite::noise::{ConnectionError, NoiseConnection};
 use smite::onion::{HopPayload, OnionBuilder};
 use smite::oracles::{
     AcceptChannelContext, AcceptChannelOracle, ChannelReadyContext, ChannelReadyOracle,
-    FundingSignedContext, FundingSignedOracle, Oracle,
+    ChannelUpdateContext, ChannelUpdateOracle, FundingSignedContext, FundingSignedOracle, Oracle,
 };
 use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
@@ -268,6 +268,11 @@ pub struct Executor<C, B, R> {
     /// and derived real ones, mapped to the channel that owns it. The target
     /// must not reuse one across channels.
     revealed_scids: HashMap<ShortChannelId, ChannelId>,
+    /// Every alias we sent in a `channel_ready`, mapped to the channel it was
+    /// sent for. We may send the same alias more than once, keeping its first
+    /// channel. The target may name a channel by such an alias in a
+    /// `channel_update`.
+    sent_scid_aliases: HashMap<ShortChannelId, ChannelId>,
     /// Transactions stored outside Bitcoin Core's mempool, typically because they
     /// were rejected by mempool policy, to be included in the next `MineBlocks`
     /// operation. Each is stored as `(txid, raw_hex)`: re-signing the same
@@ -304,6 +309,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             negotiations: HashMap::new(),
             revealed_pubkeys,
             revealed_scids: HashMap::new(),
+            sent_scid_aliases: HashMap::new(),
             private_mempool: Vec::new(),
             unmined_txids: HashSet::new(),
             mined_txids: HashSet::new(),
@@ -507,6 +513,13 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                         &mut self.revealed_pubkeys,
                         variables.len(),
                     );
+                    // Record the alias for a tracked channel only, since the
+                    // target can name only those in a `channel_update`.
+                    if let Some(alias) = cr.tlvs.short_channel_id
+                        && self.channel_states.contains_key(&cr.channel_id)
+                    {
+                        self.sent_scid_aliases.entry(alias).or_insert(cr.channel_id);
+                    }
                     let encoded = Message::ChannelReady(cr).encode();
                     self.send(&encoded, start)?;
                     None
@@ -719,6 +732,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     /// This currently includes:
     /// - `channel_ready`
     /// - `shutdown`
+    /// - `channel_update`, which is only checked, not recorded
     ///
     /// # Errors
     ///
@@ -768,8 +782,46 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 record_recv_shutdown(&mut self.channel_states, sd);
                 Ok(true)
             }
+            Message::ChannelUpdate(cu) => {
+                let channel = self
+                    .channel_for_short_channel_id(cu.short_channel_id)
+                    .and_then(|id| self.channel_states.get(&id));
+                let local_pubkey = PublicKey::from_secret_key(
+                    &Secp256k1::signing_only(),
+                    &self.context.local_node_secret,
+                );
+                ChannelUpdateOracle.evaluate(&ChannelUpdateContext {
+                    channel_update: cu,
+                    channel,
+                    target_pubkey: self.context.target_pubkey,
+                    local_pubkey,
+                    chain_hash: self.context.chain_hash,
+                })?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
+    }
+
+    /// Returns the ID of the tracked channel that `scid` names, as an alias we
+    /// sent or as its real `short_channel_id`, if any.
+    fn channel_for_short_channel_id(&mut self, scid: ShortChannelId) -> Option<ChannelId> {
+        if let Some(id) = self.sent_scid_aliases.get(&scid) {
+            return Some(*id);
+        }
+        // Derive each channel's real `short_channel_id` from its funding
+        // output's position on chain. `revealed_scids` is not used, as it also
+        // holds the aliases the target sent, which BOLT 7 does not allow here.
+        // Funding outpoints are unique per channel, so at most one channel
+        // matches.
+        let bitcoin_cli = &mut self.bitcoin_cli;
+        self.channel_states
+            .iter()
+            .filter(|(_, state)| state.is_funding_outpoint_valid)
+            .find(|(_, state)| {
+                lookup_short_channel_id(bitcoin_cli, state.config.funding_outpoint) == Some(scid)
+            })
+            .map(|(id, _)| *id)
     }
 }
 
@@ -1435,7 +1487,6 @@ fn recv_non_ping(
             Message::Unknown { .. }
             | Message::ChannelAnnouncement(_)
             | Message::NodeAnnouncement(_)
-            | Message::ChannelUpdate(_)
             | Message::AnnouncementSignatures(_)
             | Message::QueryShortChannelIds(_)
             | Message::ReplyShortChannelIdsEnd(_)
