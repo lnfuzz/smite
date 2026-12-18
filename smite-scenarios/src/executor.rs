@@ -757,7 +757,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             }
             Message::Shutdown(sd) => {
                 // TODO: `ShutdownOracle` must also reject a `shutdown`:
-                // * for a channel we already received a `shutdown` on
                 // * with a `scriptpubkey` in a form the negotiated features disallow
                 // * with a `scriptpubkey` differing from a non-zero-length upfront shutdown
                 //   script the target sent in `accept_channel` if both advertised the feature
@@ -1635,8 +1634,6 @@ fn record_recv_channel_ready(
 
 /// Records a received `shutdown`'s `scriptpubkey` in its channel's state.
 ///
-/// Only the first one is kept.
-///
 /// # Panics
 ///
 /// Panics if no matching channel exists. This should be unreachable, as
@@ -1645,14 +1642,10 @@ fn record_recv_shutdown(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     shutdown: &Shutdown,
 ) {
-    let state = channel_states
+    channel_states
         .get_mut(&shutdown.channel_id)
-        .expect("ShutdownOracle guaranteed this channel_id exists");
-    // TODO: a second `shutdown` on the same channel violates BOLT 2 and is dropped
-    // here unjudged until we have a shutdown oracle
-    state
-        .received_shutdown_script
-        .get_or_insert_with(|| shutdown.scriptpubkey.clone());
+        .expect("ShutdownOracle guaranteed this channel_id exists")
+        .received_shutdown_script = Some(shutdown.scriptpubkey.clone());
 }
 
 /// Extracts a field from a parsed `accept_channel` message.
