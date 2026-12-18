@@ -555,14 +555,9 @@ mod tests {
         ANNOUNCE_CHANNEL_FLAG, AcceptChannelTlvs, CHAIN_HASH_SIZE, OpenChannelTlvs,
         TemporaryChannelId,
     };
+    use crate::test_harness::pubkey;
     use bitcoin::hashes::Hash;
-    use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use bitcoin::{PubkeyHash, ScriptBuf, WPubkeyHash};
-
-    fn pubkey(seed: u8) -> PublicKey {
-        let sk = SecretKey::from_slice(&[seed; 32]).expect("valid secret key");
-        PublicKey::from_secret_key(&Secp256k1::new(), &sk)
-    }
 
     /// Valid `open_channel` message for testing.
     fn open_channel() -> OpenChannel {

@@ -178,25 +178,15 @@ impl Oracle<ChannelReadyContext<'_>> for ChannelReadyOracle {
 mod tests {
     use super::*;
     use crate::bolt::{ChannelId, ChannelReadyTlvs, ShortChannelId};
-    use crate::channel_tx::{ChannelConfig, ChannelPartyConfig, HolderIdentity, Side};
-    use bitcoin::OutPoint;
-    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+    use crate::test_harness::{MINIMUM_DEPTH, funded_channel_state, pubkey};
 
     /// Number of confirmations required to reach the minimum depth and expect
     /// a `channel_ready` message from the target.
-    const CONFIRMED_DEPTH: u32 = 6;
+    const CONFIRMED_DEPTH: u32 = MINIMUM_DEPTH;
 
     /// Real `short_channel_id` of the confirmed funding output, distinct from
     /// the aliases the tests advertise.
     const FUNDING_SCID: ShortChannelId = ShortChannelId::new(800_000, 2, 0);
-
-    fn secret_key(seed: u8) -> SecretKey {
-        SecretKey::from_slice(&[seed; 32]).expect("valid secret key")
-    }
-
-    fn pubkey(seed: u8) -> PublicKey {
-        PublicKey::from_secret_key(&Secp256k1::new(), &secret_key(seed))
-    }
 
     /// Valid `channel_ready` message for testing.
     fn channel_ready() -> ChannelReady {
@@ -205,43 +195,6 @@ mod tests {
             second_per_commitment_point: pubkey(2),
             tlvs: ChannelReadyTlvs::default(),
         }
-    }
-
-    /// Funded channel state for testing.
-    fn channel_state() -> ChannelState {
-        let pkey1 = pubkey(1);
-        let pkey2 = pubkey(2);
-        let party = |key| ChannelPartyConfig {
-            funding_pubkey: key,
-            payment_basepoint: key,
-            revocation_basepoint: key,
-            delayed_payment_basepoint: key,
-            htlc_basepoint: key,
-            dust_limit_satoshis: 546,
-            to_self_delay: 144,
-        };
-
-        let config = ChannelConfig {
-            funding_outpoint: OutPoint::null(),
-            funding_satoshis: 10_000_000,
-            channel_type: Features::from_bits(&[Features::OPTION_STATIC_REMOTEKEY]),
-            opener: party(pkey1),
-            acceptor: party(pkey2),
-            minimum_depth: CONFIRMED_DEPTH,
-            announce_channel: false,
-        };
-        let commitments = config
-            .new_initial_commitments(3_000_000_000, 15_000, pkey1, pkey2)
-            .expect("valid initial commitments");
-        let holder = HolderIdentity {
-            side: Side::Opener,
-            funding_privkey: secret_key(1),
-            htlc_basepoint_privkey: secret_key(1),
-        };
-
-        let mut state = ChannelState::new(config, holder, commitments, true, false, false);
-        state.funding_signed_received = true;
-        state
     }
 
     /// Oracle inputs for testing. Defaults to a conforming `channel_ready`
@@ -260,7 +213,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 channel_ready: channel_ready(),
-                channel: Some(channel_state()),
+                channel: Some(funded_channel_state()),
                 negotiated_features: Features::new(),
                 revealed_pubkeys: HashMap::new(),
                 revealed_scids: HashMap::new(),
