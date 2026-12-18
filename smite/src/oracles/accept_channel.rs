@@ -555,14 +555,7 @@ mod tests {
         ANNOUNCE_CHANNEL_FLAG, AcceptChannelTlvs, CHAIN_HASH_SIZE, OpenChannelTlvs,
         TemporaryChannelId,
     };
-    use bitcoin::hashes::Hash;
-    use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use bitcoin::{PubkeyHash, ScriptBuf, WPubkeyHash};
-
-    fn pubkey(seed: u8) -> PublicKey {
-        let sk = SecretKey::from_slice(&[seed; 32]).expect("valid secret key");
-        PublicKey::from_secret_key(&Secp256k1::new(), &sk)
-    }
+    use crate::test_harness::{p2pkh, p2wpkh, pubkey};
 
     /// Valid `open_channel` message for testing.
     fn open_channel() -> OpenChannel {
@@ -729,8 +722,8 @@ mod tests {
     fn conforming_compliant_shutdown_script_passes() {
         let mut negotiated_features = sample_negotiated_features();
         negotiated_features.set_bit(Features::OPTION_UPFRONT_SHUTDOWN_SCRIPT);
-        let legacy_script = ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()).into_bytes();
-        let segwit_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()).into_bytes();
+        let legacy_script = p2pkh();
+        let segwit_script = p2wpkh();
 
         let mut oc = open_channel();
         oc.tlvs.upfront_shutdown_script = Some(legacy_script.clone());
@@ -1087,7 +1080,7 @@ mod tests {
     #[test]
     fn accept_channel_invalid_upfront_shutdown_script() {
         let mut oc = open_channel();
-        let legacy_script = ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()).into_bytes();
+        let legacy_script = p2pkh();
         oc.tlvs.upfront_shutdown_script = Some(legacy_script.clone());
 
         let mut ac = accept_channel();
@@ -1108,7 +1101,7 @@ mod tests {
     #[test]
     fn accept_channel_missing_upfront_shutdown_script() {
         let mut oc = open_channel();
-        let valid_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()).into_bytes();
+        let valid_script = p2wpkh();
         oc.tlvs.upfront_shutdown_script = Some(valid_script);
 
         let mut negotiated_features = sample_negotiated_features();

@@ -36,4 +36,6 @@ pub mod process;
 pub mod rpc;
 pub mod runners;
 pub mod scenarios;
+#[cfg(test)]
+mod test_harness;
 pub mod violation;

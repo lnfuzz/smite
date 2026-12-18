@@ -80,67 +80,10 @@ impl Oracle<FundingSignedContext<'_>> for FundingSignedOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bolt::{COMPACT_SIGNATURE_SIZE, ChannelId, Features};
-    use crate::channel_tx::{ChannelConfig, ChannelPartyConfig, HolderIdentity, Side};
-    use bitcoin::OutPoint;
+    use crate::bolt::{COMPACT_SIGNATURE_SIZE, ChannelId};
+    use crate::channel_tx::{HolderIdentity, Side};
+    use crate::test_harness::{channel_state, secret_key};
     use bitcoin::secp256k1::ecdsa::Signature;
-    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-
-    fn secret_key(seed: u8) -> SecretKey {
-        SecretKey::from_slice(&[seed; 32]).expect("valid secret key")
-    }
-
-    fn pubkey(seed: u8) -> PublicKey {
-        PublicKey::from_secret_key(&Secp256k1::new(), &secret_key(seed))
-    }
-
-    /// Valid channel state for testing.
-    fn channel_state() -> ChannelState {
-        let skey1 = secret_key(1);
-        let pkey1 = pubkey(1);
-        let pkey2 = pubkey(2);
-
-        let config = ChannelConfig {
-            funding_outpoint: OutPoint {
-                txid: "09b0549b35f14ee862f63bd75811c6c27963c4dea6766ec6836952ec78df1e7e"
-                    .parse()
-                    .expect("valid txid hex"),
-                vout: 0,
-            },
-            funding_satoshis: 10_000_000,
-            channel_type: Features::from_bits(&[Features::OPTION_STATIC_REMOTEKEY]),
-            opener: ChannelPartyConfig {
-                funding_pubkey: pkey1,
-                payment_basepoint: pkey1,
-                revocation_basepoint: pkey1,
-                delayed_payment_basepoint: pkey1,
-                htlc_basepoint: pkey1,
-                dust_limit_satoshis: 546,
-                to_self_delay: 144,
-            },
-            acceptor: ChannelPartyConfig {
-                funding_pubkey: pkey2,
-                payment_basepoint: pkey2,
-                revocation_basepoint: pkey2,
-                delayed_payment_basepoint: pkey2,
-                htlc_basepoint: pkey2,
-                dust_limit_satoshis: 546,
-                to_self_delay: 144,
-            },
-            minimum_depth: 8,
-            announce_channel: false,
-        };
-        let commitments = config
-            .new_initial_commitments(3_000_000_000, 15_000, pkey1, pkey2)
-            .expect("valid initial commitments");
-        let holder = HolderIdentity {
-            side: Side::Opener,
-            funding_privkey: skey1,
-            htlc_basepoint_privkey: skey1,
-        };
-
-        ChannelState::new(config, holder, commitments, true, false, false)
-    }
 
     /// Valid `funding_signed` message for testing.
     fn funding_signed(channel: &ChannelState) -> FundingSigned {
