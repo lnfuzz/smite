@@ -69,4 +69,10 @@ pub enum Violation {
     /// as judged by [`crate::invoice::Invoice::decode`].
     #[error("invalid invoice {0}: {1}")]
     InvalidInvoice(String, InvoiceError),
+
+    /// The target's `shutdown` broke a BOLT 2 requirement, as judged by
+    /// [`crate::oracles::ShutdownOracle`]. The reason names the breached
+    /// requirement: it names a `channel_id` we have no channel tracked for.
+    #[error("invalid shutdown for channel_id {0}: {1}")]
+    InvalidShutdown(ChannelId, String),
 }

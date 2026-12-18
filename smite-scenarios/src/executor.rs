@@ -22,7 +22,7 @@ use smite::noise::{ConnectionError, NoiseConnection};
 use smite::onion::{HopPayload, OnionBuilder};
 use smite::oracles::{
     AcceptChannelContext, AcceptChannelOracle, ChannelReadyContext, ChannelReadyOracle,
-    FundingSignedContext, FundingSignedOracle, Oracle,
+    FundingSignedContext, FundingSignedOracle, Oracle, ShutdownContext, ShutdownOracle,
 };
 use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
@@ -756,8 +756,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 Ok(true)
             }
             Message::Shutdown(sd) => {
-                // TODO: judge received `shutdown`s with an oracle here. It must reject one:
-                // * for an untracked channel
+                // TODO: `ShutdownOracle` must also reject a `shutdown`:
                 // * for a channel whose `funding_signed` we haven't received yet
                 // * for a channel we already received a `shutdown` on
                 // * with a `scriptpubkey` in a form the negotiated features disallow
@@ -765,6 +764,10 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 //   script the target sent in `accept_channel` if both advertised the feature
                 // * sent while updates are pending on our commitment transaction, once we track
                 //   updates the target sends
+                ShutdownOracle.evaluate(&ShutdownContext {
+                    shutdown: sd,
+                    channel: self.channel_states.get(&sd.channel_id),
+                })?;
                 record_recv_shutdown(&mut self.channel_states, sd);
                 Ok(true)
             }
@@ -1633,19 +1636,24 @@ fn record_recv_channel_ready(
 
 /// Records a received `shutdown`'s `scriptpubkey` in its channel's state.
 ///
-/// Only the first one is kept. A `shutdown` for a channel we do not track is not
-/// recorded.
+/// Only the first one is kept.
+///
+/// # Panics
+///
+/// Panics if no matching channel exists. This should be unreachable, as
+/// `ShutdownOracle` reports such messages as a [`Violation`].
 fn record_recv_shutdown(
     channel_states: &mut HashMap<ChannelId, ChannelState>,
     shutdown: &Shutdown,
 ) {
-    if let Some(state) = channel_states.get_mut(&shutdown.channel_id) {
-        // TODO: a second `shutdown` on the same channel violates BOLT 2 and is dropped
-        // here unjudged until we have a shutdown oracle
-        state
-            .received_shutdown_script
-            .get_or_insert_with(|| shutdown.scriptpubkey.clone());
-    }
+    let state = channel_states
+        .get_mut(&shutdown.channel_id)
+        .expect("ShutdownOracle guaranteed this channel_id exists");
+    // TODO: a second `shutdown` on the same channel violates BOLT 2 and is dropped
+    // here unjudged until we have a shutdown oracle
+    state
+        .received_shutdown_script
+        .get_or_insert_with(|| shutdown.scriptpubkey.clone());
 }
 
 /// Extracts a field from a parsed `accept_channel` message.
