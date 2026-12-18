@@ -76,8 +76,9 @@ pub enum Violation {
     /// - it names a `channel_id` we have no channel tracked for,
     /// - it arrives before the target funded the channel with its
     ///   `funding_signed`,
-    /// - the target already sent a `shutdown` for the channel, or
-    /// - its `scriptpubkey` is not a standard form for the negotiated features.
+    /// - the target already sent a `shutdown` for the channel,
+    /// - its `scriptpubkey` is not a standard form for the negotiated features, or
+    /// - updates are pending on our commitment.
     #[error("invalid shutdown for channel_id {0}: {1}")]
     InvalidShutdown(ChannelId, String),
 }
