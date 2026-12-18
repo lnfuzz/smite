@@ -104,13 +104,13 @@ fn is_simple_close_op_return(script: &Script) -> bool {
 #[cfg(test)]
 mod tests {
     use bitcoin::opcodes::all::{
-        OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_PUSHBYTES_0, OP_PUSHBYTES_1,
-        OP_PUSHBYTES_20, OP_PUSHBYTES_21, OP_PUSHBYTES_32, OP_PUSHDATA1, OP_PUSHNUM_1,
-        OP_PUSHNUM_16, OP_RETURN,
+        OP_PUSHBYTES_0, OP_PUSHBYTES_1, OP_PUSHBYTES_20, OP_PUSHBYTES_21, OP_PUSHDATA1,
+        OP_PUSHNUM_1, OP_PUSHNUM_16, OP_RETURN,
     };
 
     use super::super::CHANNEL_ID_SIZE;
     use super::*;
+    use crate::test_harness::{anysegwit, p2pkh, p2sh, p2wpkh, p2wsh, simple_close};
 
     fn no_features() -> Features {
         Features::new()
@@ -126,44 +126,6 @@ mod tests {
             Features::OPTION_SHUTDOWN_ANYSEGWIT,
             Features::OPTION_SIMPLE_CLOSE,
         ])
-    }
-
-    fn p2pkh() -> Vec<u8> {
-        let mut spk = vec![OP_DUP.to_u8(), OP_HASH160.to_u8(), OP_PUSHBYTES_20.to_u8()];
-        spk.extend_from_slice(&[0x11; 20]);
-        spk.extend_from_slice(&[OP_EQUALVERIFY.to_u8(), OP_CHECKSIG.to_u8()]);
-        spk
-    }
-
-    fn p2sh() -> Vec<u8> {
-        let mut spk = vec![OP_HASH160.to_u8(), OP_PUSHBYTES_20.to_u8()];
-        spk.extend_from_slice(&[0x22; 20]);
-        spk.push(OP_EQUAL.to_u8());
-        spk
-    }
-
-    fn p2wpkh() -> Vec<u8> {
-        let mut spk = vec![OP_PUSHBYTES_0.to_u8(), OP_PUSHBYTES_20.to_u8()];
-        spk.extend_from_slice(&[0x33; 20]);
-        spk
-    }
-
-    fn p2wsh() -> Vec<u8> {
-        let mut spk = vec![OP_PUSHBYTES_0.to_u8(), OP_PUSHBYTES_32.to_u8()];
-        spk.extend_from_slice(&[0x44; 32]);
-        spk
-    }
-
-    fn anysegwit() -> Vec<u8> {
-        let mut spk = vec![OP_PUSHNUM_1.to_u8(), 32];
-        spk.extend_from_slice(&[0x00; 32]);
-        spk
-    }
-
-    fn simple_close() -> Vec<u8> {
-        let mut spk = vec![OP_RETURN.to_u8(), 6];
-        spk.extend_from_slice(&[0xab; 6]);
-        spk
     }
 
     #[test]
