@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::Args;
 
@@ -36,6 +36,19 @@ const VERIFY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 // Index 0 (explore) is AFL++'s default schedule; the primary runs it implicitly
 // with no -p flag, so secondaries cycling past the end wrap onto the safe default.
 const POWER_SCHEDULES: &[&str] = &["explore", "fast", "coe", "lin", "quad", "exploit", "rare"];
+
+/// The AFL++ input-directory argument (`-i`) for a runner.
+///
+/// Shared by `start` and `resume`, the two commands that launch runners.
+#[derive(Clone, Copy)]
+pub(crate) enum FuzzInput<'a> {
+    /// `-i <seed_dir>`: begin a fresh campaign, calibrating from this corpus.
+    Seeds(&'a Path),
+    /// `-i -`: resume in place from the queue already in the output directory.
+    /// AFL++ reuses the same command line with `-i -` to restart a run (see
+    /// `docs/fuzzing_in_depth.md` §f; sets `in_place_resume` in `afl-fuzz.c`).
+    Resume,
+}
 
 /// Command handler for `smitebot start`.
 pub struct StartCommand;
@@ -123,7 +136,7 @@ impl StartCommand {
 
         state.save_campaign(&state.id)?;
 
-        launch_runners(&config, &seed_dir, &mut state)?;
+        launch_runners(&config, FuzzInput::Seeds(&seed_dir), &mut state)?;
         let state_path = state.save_campaign(&state.id)?;
 
         log::info!("campaign {} is running", state.id);
@@ -140,9 +153,9 @@ impl StartCommand {
 
 /// Spawns all runners inside a tmux session, verifies they produce
 /// `fuzzer_stats`, and updates campaign state with PIDs.
-fn launch_runners(
+pub(crate) fn launch_runners(
     config: &CampaignConfig,
-    seed_dir: &Path,
+    input: FuzzInput,
     state: &mut CampaignState,
 ) -> Result<(), CliError> {
     let session = &state.tmux_session;
@@ -151,11 +164,19 @@ fn launch_runners(
         config.runners
     );
 
+    // Capture each runner's current fuzzer_stats mtime before launch. On `start`
+    // the output dir is empty so every baseline is None; on `resume` the prior
+    // run's fuzzer_stats is still present, and gating on a newer mtime keeps
+    // verify_startup from reading a stale PID (see fresh_fuzzer_pid).
+    let baseline: Vec<Option<SystemTime>> = (0..config.runners)
+        .map(|id| fuzzer_stats_mtime(&config.output_dir, id))
+        .collect();
+
     let testcache_mb = testcache_size_mb();
     let mut runners = Vec::new();
 
     for id in 0..config.runners {
-        let cmd = build_runner_shell_cmd(config, id, seed_dir, testcache_mb);
+        let cmd = build_runner_shell_cmd(config, id, input, testcache_mb);
         let window_name = tmux::runner_window_name(id);
 
         let result = if id == 0 {
@@ -187,6 +208,7 @@ fn launch_runners(
         &config.output_dir,
         &mut state.runners,
         VERIFY_TIMEOUT,
+        &baseline,
     ) {
         // verify_startup has already logged the specific reason per runner
         // (window died, or ceiling reached).
@@ -237,12 +259,11 @@ fn ensure_seed_dir(config: &CampaignConfig) -> std::io::Result<PathBuf> {
 /// Returns the path of the first runner `fuzzer_stats` already present under
 /// `output_dir`, indicating a prior campaign's output.
 ///
-/// `start` begins fresh campaigns only. A leftover `fuzzer_stats` would make
-/// `verify_startup` read a stale PID and wrongly report a runner as started, so
-/// its presence is rejected up front. Resuming an existing output dir is not yet
-/// supported. AFL++ writes each runner's output to `output_dir/<id>` (see
+/// `start` uses this to reject a pre-populated `output_dir` (it begins fresh
+/// campaigns only); `resume` uses it inversely, requiring prior output to
+/// restart from. AFL++ writes each runner's output to `output_dir/<id>` (see
 /// `RunnerState::name`).
-fn existing_campaign_runner(output_dir: &Path, runners: u16) -> Option<PathBuf> {
+pub(crate) fn existing_campaign_runner(output_dir: &Path, runners: u16) -> Option<PathBuf> {
     (0..runners)
         .map(|id| output_dir.join(id.to_string()).join("fuzzer_stats"))
         .find(|p| p.exists())
@@ -255,14 +276,17 @@ fn existing_campaign_runner(output_dir: &Path, runners: u16) -> Option<PathBuf> 
 /// which under Nyx can take minutes for a large corpus. A runner whose window
 /// dies before producing `fuzzer_stats` is reported as a failure immediately.
 /// If `timeout` fires while windows are still alive, the campaign is marked
-/// running anyway as the runners are calibrating a large corpus. `execute`
-/// rejects a pre-populated `output_dir` up front (see `existing_campaign_runner`),
-/// so a `fuzzer_stats` appearing here always belongs to this run.
+/// running anyway as the runners are calibrating a large corpus. `baseline` is
+/// each runner's `fuzzer_stats` mtime captured before launch: on `start` it is
+/// all `None` (empty output dir), while on `resume` the previous run's
+/// `fuzzer_stats` is still present, so a newer mtime is required before its PID
+/// is read as this run's (see `fresh_fuzzer_pid`).
 fn verify_startup(
     session: &str,
     output_dir: &Path,
     runners: &mut [RunnerState],
     timeout: Duration,
+    baseline: &[Option<SystemTime>],
 ) -> bool {
     let deadline = Instant::now() + timeout;
 
@@ -273,7 +297,7 @@ fn verify_startup(
                 continue;
             }
             let stats_path = output_dir.join(runner.name()).join("fuzzer_stats");
-            if let Some(pid) = read_fuzzer_pid(&stats_path) {
+            if let Some(pid) = fresh_fuzzer_pid(&stats_path, baseline[usize::from(runner.id)]) {
                 runner.pid = Some(pid);
             } else {
                 all_ready = false;
@@ -354,6 +378,31 @@ fn read_fuzzer_pid(path: &Path) -> Option<u32> {
         .find(|l| l.trim_start().starts_with("fuzzer_pid"))
         .and_then(|l| l.split(':').nth(1))
         .and_then(|v| v.trim().parse().ok())
+}
+
+/// Modification time of a runner's `fuzzer_stats`, or `None` if it does not exist.
+fn fuzzer_stats_mtime(output_dir: &Path, id: u16) -> Option<SystemTime> {
+    fs::metadata(output_dir.join(id.to_string()).join("fuzzer_stats"))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// Returns a runner's `fuzzer_pid` once its `fuzzer_stats` is newer than `baseline`.
+///
+/// `baseline` is the file's mtime captured before (re)launch, or `None` when no
+/// prior file existed. On `start` the output dir is empty, so `baseline` is
+/// `None` and any readable stats counts. On `resume` the previous run's
+/// `fuzzer_stats` is still present with its old PID; requiring a newer mtime
+/// ensures the PID read belongs to the relaunched `afl-fuzz`, not the stale file.
+fn fresh_fuzzer_pid(stats_path: &Path, baseline: Option<SystemTime>) -> Option<u32> {
+    let pid = read_fuzzer_pid(stats_path)?;
+    match baseline {
+        None => Some(pid),
+        Some(base) => {
+            let mtime = fs::metadata(stats_path).ok()?.modified().ok()?;
+            (mtime > base).then_some(pid)
+        }
+    }
 }
 
 /// FNV-1a hash of `runner_id` followed by `name`, reduced to `0..100`.
@@ -472,7 +521,7 @@ fn testcache_size_mb() -> Option<u64> {
 fn build_runner_shell_cmd(
     config: &CampaignConfig,
     id: u16,
-    seed_dir: &Path,
+    input: FuzzInput,
     testcache_mb: Option<u64>,
 ) -> String {
     let afl_fuzz = afl_bin_dir(&config.aflpp_path).join("afl-fuzz");
@@ -507,7 +556,10 @@ fn build_runner_shell_cmd(
     parts.extend([
         "-Y".to_string(),
         "-i".to_string(),
-        shell_quote(&seed_dir.display().to_string()),
+        match input {
+            FuzzInput::Seeds(seed_dir) => shell_quote(&seed_dir.display().to_string()),
+            FuzzInput::Resume => "-".to_string(),
+        },
         "-o".to_string(),
         shell_quote(&config.output_dir.display().to_string()),
         if id == 0 { "-M" } else { "-S" }.to_string(),
@@ -598,6 +650,42 @@ mod tests {
     }
 
     #[test]
+    fn fresh_fuzzer_pid_accepts_any_stats_when_no_baseline() {
+        // A fresh campaign has no prior fuzzer_stats, so baseline is None and
+        // any readable stats file counts as started.
+        let dir = tempfile::tempdir().unwrap();
+        let stats = dir.path().join("fuzzer_stats");
+        fs::write(&stats, "fuzzer_pid        : 99\n").unwrap();
+        assert_eq!(fresh_fuzzer_pid(&stats, None), Some(99));
+    }
+
+    #[test]
+    fn fresh_fuzzer_pid_rejects_stats_not_newer_than_baseline() {
+        // On resume the prior run's fuzzer_stats is still present. Until
+        // afl-fuzz rewrites it (advancing the mtime), its stale PID must not be
+        // read as a started runner.
+        let dir = tempfile::tempdir().unwrap();
+        let stats = dir.path().join("fuzzer_stats");
+        fs::write(&stats, "fuzzer_pid        : 7\n").unwrap();
+        let baseline = fs::metadata(&stats).unwrap().modified().unwrap();
+        assert_eq!(fresh_fuzzer_pid(&stats, Some(baseline)), None);
+    }
+
+    #[test]
+    fn fresh_fuzzer_pid_accepts_stats_newer_than_baseline() {
+        // Once afl-fuzz rewrites fuzzer_stats on resume, its mtime advances past
+        // the baseline and the new PID is read.
+        let dir = tempfile::tempdir().unwrap();
+        let stats = dir.path().join("fuzzer_stats");
+        fs::write(&stats, "fuzzer_pid        : 7\n").unwrap();
+        let baseline = fs::metadata(&stats).unwrap().modified().unwrap();
+        let file = fs::File::options().write(true).open(&stats).unwrap();
+        file.set_modified(baseline + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(fresh_fuzzer_pid(&stats, Some(baseline)), Some(7));
+    }
+
+    #[test]
     fn verify_startup_reads_pids_from_fuzzer_stats() {
         let dir = tempfile::tempdir().unwrap();
         let stats_content =
@@ -614,12 +702,14 @@ mod tests {
             fs::write(runner_dir.join("fuzzer_stats"), stats_content).unwrap();
         }
 
-        // All stats are present on the first poll.
+        // All stats are present on the first poll. A fresh start has no prior
+        // fuzzer_stats, so every baseline is None.
         assert!(verify_startup(
             "no-such-session",
             dir.path(),
             &mut runners,
             Duration::from_secs(5),
+            &[None, None],
         ));
         assert_eq!(runners[0].pid, Some(42));
         assert_eq!(runners[1].pid, Some(42));
@@ -637,6 +727,7 @@ mod tests {
             dir.path(),
             &mut runners,
             Duration::from_millis(1),
+            &[None],
         ));
         assert!(runners[0].pid.is_none());
     }
@@ -841,7 +932,7 @@ mod tests {
         let config = sample_config(dir.path());
         let seed_dir = dir.path().join("seeds");
 
-        let cmd = build_runner_shell_cmd(&config, 0, &seed_dir, Some(500));
+        let cmd = build_runner_shell_cmd(&config, 0, FuzzInput::Seeds(&seed_dir), Some(500));
 
         assert!(cmd.contains("exec"));
         assert!(cmd.contains("afl-fuzz"));
@@ -858,10 +949,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = sample_config(dir.path());
         let seed_dir = dir.path().join("seeds");
-        assert!(!build_runner_shell_cmd(&config, 3, &seed_dir, None).contains("AFL_NYX_LOG"));
+        assert!(
+            !build_runner_shell_cmd(&config, 3, FuzzInput::Seeds(&seed_dir), None)
+                .contains("AFL_NYX_LOG")
+        );
 
         config.nyx_log = true;
-        let cmd = build_runner_shell_cmd(&config, 3, &seed_dir, None);
+        let cmd = build_runner_shell_cmd(&config, 3, FuzzInput::Seeds(&seed_dir), None);
         let log = dir.path().join("out/3/nyx.log");
         assert!(cmd.contains(&format!("AFL_NYX_LOG='{}'", log.display())));
     }
@@ -876,7 +970,7 @@ mod tests {
             .insert("AFL_NYX_LOG".to_string(), "/tmp/custom.log".to_string());
         let seed_dir = dir.path().join("seeds");
 
-        let cmd = build_runner_shell_cmd(&config, 3, &seed_dir, None);
+        let cmd = build_runner_shell_cmd(&config, 3, FuzzInput::Seeds(&seed_dir), None);
 
         let log = dir.path().join("out/3/nyx.log");
         let default_pos = cmd
@@ -892,11 +986,23 @@ mod tests {
         let config = sample_config(dir.path());
         let seed_dir = dir.path().join("seeds");
 
-        let cmd = build_runner_shell_cmd(&config, 1, &seed_dir, None);
+        let cmd = build_runner_shell_cmd(&config, 1, FuzzInput::Seeds(&seed_dir), None);
 
         assert!(cmd.contains("-S"));
         assert!(!cmd.contains("-M"));
         assert!(!cmd.contains("AFL_FINAL_SYNC"));
+    }
+
+    #[test]
+    fn build_runner_shell_cmd_resume_uses_dash_input() {
+        // Resume passes `-i -` so afl-fuzz restarts in place from the queue
+        // already in the output dir, rather than a seed corpus.
+        let dir = tempfile::tempdir().unwrap();
+        let config = sample_config(dir.path());
+
+        let cmd = build_runner_shell_cmd(&config, 0, FuzzInput::Resume, None);
+
+        assert!(cmd.contains("-i -"), "resume must pass `-i -`: {cmd}");
     }
 
     #[test]
@@ -928,7 +1034,7 @@ AFL_IMPORT_FIRST = "0"
         let config = CampaignConfig::load(&config_path).unwrap();
         let seed_dir = dir.path().join("seeds");
 
-        let cmd = build_runner_shell_cmd(&config, 1, &seed_dir, None);
+        let cmd = build_runner_shell_cmd(&config, 1, FuzzInput::Seeds(&seed_dir), None);
 
         // Strategy sets AFL_IMPORT_FIRST='1' (runners < 16) first, user override
         // AFL_IMPORT_FIRST='0' last. Both appear; shell uses the last assignment.
