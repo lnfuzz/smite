@@ -8,7 +8,8 @@ use crate::channel_tx::{
     ChannelCommitments, ChannelConfig, CommitmentError, CommitmentState, HolderIdentity, Htlc, Side,
 };
 use bitcoin::secp256k1::PublicKey;
-use std::collections::VecDeque;
+use bitcoin::secp256k1::ecdsa::Signature;
+use std::collections::{HashMap, VecDeque};
 
 /// A commitment update sent by one side, applied to each side's commitment in
 /// turn as commitments are signed and revoked.
@@ -75,18 +76,22 @@ pub struct ChannelState {
     /// Commitment updates not yet irrevocably committed on both sides'
     /// commitments, moved along as commitments are exchanged and revoked.
     pub commitment_updates: ChannelCommitmentUpdates,
-    /// Opener's next per-commitment point used to build its next commitment,
+    /// Holder's next per-commitment point used to build its next commitment,
     /// revealed by `channel_ready` and then each `revoke_and_ack`. `None` until
     /// known.
-    pub opener_next_per_commitment_point: Option<PublicKey>,
-    /// Acceptor's next per-commitment point used to build its next commitment,
-    /// revealed by `channel_ready` and then each `revoke_and_ack`. `None` until
-    /// known.
-    pub acceptor_next_per_commitment_point: Option<PublicKey>,
-    /// The `second_per_commitment_point` from the first received `channel_ready`,
-    /// recorded so a resend can be checked to carry the same point. `None`
-    /// until a `channel_ready` is received.
-    pub received_channel_ready_point: Option<PublicKey>,
+    pub holder_next_per_commitment_point: Option<PublicKey>,
+    /// Counterparty's revealed per-commitment points, keyed by commitment
+    /// number: 0 from its `open_channel` / `accept_channel`, 1 from its
+    /// `channel_ready`, and each later one from the `revoke_and_ack` revoking
+    /// the commitment two before it.
+    pub counterparty_per_commitment_points: HashMap<u64, PublicKey>,
+    /// Commitment number the counterparty's next `revoke_and_ack` revokes.
+    pub counterparty_next_revocation_number: u64,
+    /// Whether the counterparty surely replies with a `revoke_and_ack` to the
+    /// last `commitment_signed` we sent, which holds only if we sent it after
+    /// both sides sent `channel_ready` and before we sent `shutdown`. Outside
+    /// that window it may not reply, so we do not wait to avoid hanging.
+    pub counterparty_owes_revoke_and_ack: bool,
     /// Whether the on-chain output at the advertised funding outpoint matches
     /// the negotiated funding script and amount.
     pub is_funding_outpoint_valid: bool,
@@ -104,6 +109,8 @@ pub struct ChannelState {
     /// Whether a `funding_signed` has already been accepted for this channel.
     /// Any later one means the target re-signed a channel it already funded.
     pub funding_signed_received: bool,
+    /// Whether we sent a `shutdown`.
+    pub sent_shutdown: bool,
     /// Whether we sent a `shutdown` after both sides sent `channel_ready`.
     pub sent_shutdown_after_channel_ready_exchange: bool,
     /// The `scriptpubkey` of the peer's `shutdown`, once it has sent one. A
@@ -145,7 +152,9 @@ impl ChannelCommitmentUpdates {
 }
 
 impl ChannelState {
-    /// Constructs a channel state with both next per-commitment points unknown.
+    /// Constructs a channel state with the holder's next per-commitment point
+    /// unknown, and only the counterparty's first one, from its initial
+    /// commitment, known.
     #[must_use]
     pub fn new(
         config: ChannelConfig,
@@ -155,18 +164,23 @@ impl ChannelState {
         was_funding_mined_prematurely: bool,
         sent_invalid_signature: bool,
     ) -> Self {
+        let counterparty_first_pcp = commitments
+            .state(holder.counterparty_side())
+            .per_commitment_point;
         Self {
             config,
             holder,
             commitments,
             commitment_updates: ChannelCommitmentUpdates::default(),
-            opener_next_per_commitment_point: None,
-            acceptor_next_per_commitment_point: None,
-            received_channel_ready_point: None,
+            holder_next_per_commitment_point: None,
+            counterparty_per_commitment_points: HashMap::from([(0, counterparty_first_pcp)]),
+            counterparty_next_revocation_number: 0,
+            counterparty_owes_revoke_and_ack: false,
             is_funding_outpoint_valid,
             was_funding_mined_prematurely,
             sent_invalid_signature,
             funding_signed_received: false,
+            sent_shutdown: false,
             sent_shutdown_after_channel_ready_exchange: false,
             received_shutdown_script: None,
         }
@@ -184,39 +198,46 @@ impl ChannelState {
         self.commitments.state(self.holder.counterparty_side())
     }
 
-    /// Returns the holder's next per-commitment point.
+    /// Returns `true` if signing the counterparty's current commitment requires
+    /// a per-commitment point it has not revealed yet.
     #[must_use]
-    pub fn next_holder_per_commitment_point(&self) -> &Option<PublicKey> {
-        match self.holder.side {
-            Side::Opener => &self.opener_next_per_commitment_point,
-            Side::Acceptor => &self.acceptor_next_per_commitment_point,
-        }
+    pub fn is_counterparty_per_commitment_point_missing(&self) -> bool {
+        let commitment = self.counterparty_commitment_state();
+        let is_point_known = self
+            .counterparty_per_commitment_point(commitment.commitment_number)
+            .is_some();
+
+        !is_point_known && self.config.needs_per_commitment_point(commitment)
     }
 
-    /// Returns a mutable reference to the holder's next per-commitment point.
-    pub fn next_holder_per_commitment_point_mut(&mut self) -> &mut Option<PublicKey> {
-        match self.holder.side {
-            Side::Opener => &mut self.opener_next_per_commitment_point,
-            Side::Acceptor => &mut self.acceptor_next_per_commitment_point,
-        }
-    }
-
-    /// Returns the counterparty's next per-commitment point.
+    /// Returns the counterparty's revealed point for `commitment_number`.
     #[must_use]
-    pub fn next_counterparty_per_commitment_point(&self) -> &Option<PublicKey> {
-        match self.holder.counterparty_side() {
-            Side::Opener => &self.opener_next_per_commitment_point,
-            Side::Acceptor => &self.acceptor_next_per_commitment_point,
-        }
+    pub fn counterparty_per_commitment_point(&self, commitment_number: u64) -> Option<PublicKey> {
+        self.counterparty_per_commitment_points
+            .get(&commitment_number)
+            .copied()
     }
 
-    /// Returns a mutable reference to the counterparty's next per-commitment
-    /// point.
-    pub fn next_counterparty_per_commitment_point_mut(&mut self) -> &mut Option<PublicKey> {
-        match self.holder.counterparty_side() {
-            Side::Opener => &mut self.opener_next_per_commitment_point,
-            Side::Acceptor => &mut self.acceptor_next_per_commitment_point,
-        }
+    /// Returns the point revealed by the counterparty's first `channel_ready`.
+    #[must_use]
+    pub fn counterparty_channel_ready_point(&self) -> Option<PublicKey> {
+        self.counterparty_per_commitment_point(1)
+    }
+
+    /// Returns `true` if both sides have sent `channel_ready`.
+    #[must_use]
+    pub fn is_channel_ready_exchanged(&self) -> bool {
+        let sent_channel_ready = self.holder_commitment_state().commitment_number > 0
+            || self.holder_next_per_commitment_point.is_some();
+
+        sent_channel_ready && self.counterparty_channel_ready_point().is_some()
+    }
+
+    /// Records the counterparty's `channel_ready` point, keeping the first one.
+    pub fn record_counterparty_channel_ready(&mut self, point: PublicKey) {
+        self.counterparty_per_commitment_points
+            .entry(1)
+            .or_insert(point);
     }
 
     /// Returns the update queue of the holder's commitment.
@@ -238,6 +259,43 @@ impl ChannelState {
             .queue_mut(update.sender().other())
             .pending_commit
             .push(update);
+    }
+
+    /// Applies pending updates to the counterparty's commitment and advances
+    /// its commitment number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pending update cannot be applied.
+    pub fn advance_counterparty_commitment(&mut self) -> Result<(), CommitmentError> {
+        let counterparty_side = self.holder.counterparty_side();
+        self.commit_updates(counterparty_side)?;
+        self.commitments
+            .advance_commitment_number(counterparty_side);
+        Ok(())
+    }
+
+    /// Signs the counterparty's current commitment and its non-dust HTLC
+    /// outputs in commitment-output order.
+    ///
+    /// Uses the revealed per-commitment point when known. If no output depends
+    /// on that point, the previous point can stand in without affecting the
+    /// signatures.
+    ///
+    /// Callers must check [`Self::is_counterparty_per_commitment_point_missing`]
+    /// before signing and wait for the point if required. Signing with the
+    /// previous point in that case can produce invalid signatures.
+    #[must_use]
+    pub fn sign_counterparty_commitment(&mut self) -> (Signature, Vec<Signature>) {
+        let counterparty_side = self.holder.counterparty_side();
+        let commitment_number = self.counterparty_commitment_state().commitment_number;
+        if let Some(point) = self.counterparty_per_commitment_point(commitment_number) {
+            self.commitments
+                .update_per_commitment_point(counterparty_side, point);
+        }
+
+        self.config
+            .sign_counterparty_commitment(&self.commitments, &self.holder)
     }
 
     /// Applies the updates pending for `side`'s commitment, on the
@@ -271,6 +329,22 @@ impl ChannelState {
             .pending_revoke
             .push_back(updates);
         Ok(())
+    }
+
+    /// Records the counterparty's `revoke_and_ack` and returns the commitment
+    /// number of the newly revealed point.
+    pub fn record_counterparty_revoke_and_ack(&mut self, next_point: PublicKey) -> u64 {
+        // The message revokes the oldest unrevoked commitment. The next
+        // commitment's point is already known, so the message reveals the
+        // point for the one after that.
+        let commitment_number = self.counterparty_next_revocation_number + 2;
+        // The next `revoke_and_ack` revokes the commitment right after the one
+        // just revoked.
+        self.counterparty_next_revocation_number += 1;
+        self.counterparty_per_commitment_points
+            .insert(commitment_number, next_point);
+        self.revoke_updates(self.holder.counterparty_side());
+        commitment_number
     }
 
     /// Forwards the oldest batch of updates applied to `side`'s commitment, if
