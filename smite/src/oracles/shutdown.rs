@@ -18,8 +18,9 @@ pub struct ShutdownContext<'a> {
 }
 
 /// Checks that a received `shutdown` names a channel the target funded, that it
-/// is the only one for that channel, and that its `scriptpubkey` is a standard
-/// form for the negotiated features.
+/// is the only one for that channel, that its `scriptpubkey` is a standard form
+/// for the negotiated features, and that no updates are pending on our
+/// commitment.
 pub struct ShutdownOracle;
 
 impl Oracle<ShutdownContext<'_>> for ShutdownOracle {
@@ -64,6 +65,15 @@ impl Oracle<ShutdownContext<'_>> for ShutdownOracle {
             ));
         }
 
+        // Check that the target signed every pending update into our commitment.
+        let pending = channel.holder_commitment_updates().pending_commit.len();
+        if pending > 0 {
+            return Err(Violation::InvalidShutdown(
+                *channel_id,
+                format!("pending updates: {pending} update(s) are not yet in our commitment"),
+            ));
+        }
+
         Ok(())
     }
 }
@@ -72,6 +82,8 @@ impl Oracle<ShutdownContext<'_>> for ShutdownOracle {
 mod tests {
     use super::*;
     use crate::bolt::ChannelId;
+    use crate::channel_state::CommitmentUpdate;
+    use crate::channel_tx::Side;
     use crate::test_harness::{anysegwit, funded_channel_state, p2pkh, p2sh, p2wpkh};
 
     /// Valid `shutdown` message for testing.
@@ -156,6 +168,38 @@ mod tests {
             &inputs,
             "unfunded channel: no funding_signed was received for it",
         );
+    }
+
+    #[test]
+    fn rejects_pending_update_on_our_commitment() {
+        // The holder is the opener, so an update the acceptor sent is pending
+        // on our commitment.
+        let mut inputs = OracleInputs::default();
+        inputs
+            .channel_mut()
+            .queue_update(CommitmentUpdate::FailHtlc {
+                id: 0,
+                offerer: Side::Opener,
+            });
+
+        assert_fail(
+            &inputs,
+            "pending updates: 1 update(s) are not yet in our commitment",
+        );
+    }
+
+    #[test]
+    fn accepts_pending_update_on_target_commitment() {
+        // An update we sent is pending on the target's commitment, which does
+        // not restrict the target from sending `shutdown`.
+        let mut inputs = OracleInputs::default();
+        inputs
+            .channel_mut()
+            .queue_update(CommitmentUpdate::UpdateFee {
+                feerate_per_kw: 20_000,
+            });
+
+        assert_pass(&inputs);
     }
 
     #[test]

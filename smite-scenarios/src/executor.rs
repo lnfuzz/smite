@@ -834,11 +834,9 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                 Ok(true)
             }
             Message::Shutdown(sd) => {
-                // TODO: `ShutdownOracle` must also reject a `shutdown`:
-                // * with a `scriptpubkey` differing from a non-zero-length upfront shutdown
-                //   script the target sent in `accept_channel` if both advertised the feature
-                // * sent while updates are pending on our commitment transaction, once we track
-                //   updates the target sends
+                // TODO: `ShutdownOracle` must also reject a `shutdown` with a `scriptpubkey`
+                // differing from a non-zero-length upfront shutdown script the target sent in
+                // `accept_channel` if both advertised the feature.
                 ShutdownOracle.evaluate(&ShutdownContext {
                     shutdown: sd,
                     channel: self.channel_states.get(&sd.channel_id),
