@@ -61,6 +61,21 @@ impl AnyGenerator {
         Self::FundingFlow(FundingFlowGenerator),
     ];
 
+    /// Stable configuration name for this generator.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::AnnouncementSignatures(_) => "AnnouncementSignatures",
+            Self::ChannelAnnouncement(_) => "ChannelAnnouncement",
+            Self::ChannelUpdate(_) => "ChannelUpdate",
+            Self::NodeAnnouncement(_) => "NodeAnnouncement",
+            Self::OpenChannel(_) => "OpenChannel",
+            Self::FundingCreated(_) => "FundingCreated",
+            Self::ChannelReady(_) => "ChannelReady",
+            Self::FundingFlow(_) => "FundingFlow",
+        }
+    }
+
     /// Relative pick weight for [`Self::choose`]; 0 disables.
     #[must_use]
     pub fn weight(&self) -> u32 {
