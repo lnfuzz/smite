@@ -937,6 +937,28 @@ fn execute_create_and_broadcast_tx() {
     assert_eq!(fx.rpc().chain_syncs, 0);
 }
 
+#[test]
+fn execute_tracks_transaction_confirmations() {
+    let mut b = ProgramBuilder::new();
+    let first = create_funding_tx(&mut b);
+    b.append(Operation::BroadcastTransaction, &[first.tx]);
+    b.append(Operation::MineBlocks(2), &[]);
+    b.append(Operation::BroadcastTransaction, &[first.tx]);
+    let second = create_funding_tx(&mut b);
+    b.append(Operation::BroadcastTransaction, &[second.tx]);
+    b.append(Operation::MineBlocks(1), &[]);
+
+    let mut second_utxo = sample_utxo();
+    second_utxo.outpoint.vout = 1;
+    let mut fx = Fixture::new().with_utxos(vec![sample_utxo(), second_utxo]);
+    fx.run(&b.build());
+
+    let first_txid = fx.bitcoin().broadcast_calls[0].compute_txid();
+    let second_txid = fx.bitcoin().broadcast_calls[2].compute_txid();
+    assert_eq!(fx.tx_confirmations().get(&first_txid), Some(&3));
+    assert_eq!(fx.tx_confirmations().get(&second_txid), Some(&1));
+}
+
 // LookupShortChannelId should combine the confirmed block position with
 // the funding output's vout to produce the correct SCID, which we verify
 // by feeding it into a channel_announcement and decoding the sent message.
