@@ -2460,6 +2460,28 @@ fn execute_recv_shutdown_unknown_channel() {
 }
 
 #[test]
+fn execute_recv_shutdown_unfunded_channel() {
+    // The target answers our `funding_created` with a `shutdown` instead of
+    // the `funding_signed` that funds the channel.
+    let err = Fixture::new()
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&Message::Shutdown(Shutdown::for_channel(
+            funding_channel_id(),
+            ShutdownScriptVariant::P2wpkh([0xcd; 20]).encode(),
+        )))
+        .run_err(&fund_channel_program());
+
+    let ExecuteError::Violation(Violation::InvalidShutdown(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert_eq!(
+        reason,
+        "unfunded channel: no funding_signed was received for it"
+    );
+}
+
+#[test]
 fn execute_recv_shutdown_untracked_channel_is_noop() {
     let (fx, _) = recv_channel_ready_fixture();
     let channel_id = funding_channel_id();
