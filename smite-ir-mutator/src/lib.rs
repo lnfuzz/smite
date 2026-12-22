@@ -85,7 +85,7 @@ impl MutatorState {
             let mut selected: Vec<AnyGenerator> = Vec::new();
             for name in value.split(',').map(str::trim) {
                 if name.is_empty() {
-                    return Err("SMITE_IR_GENERATORS contains an empty generator name".into());
+                    return Err("SMITE_IR_GENERATORS contains an empty generator name".to_string());
                 }
                 let Some(&generator) = AnyGenerator::ALL.iter().find(|g| g.name() == name) else {
                     let valid = AnyGenerator::ALL
@@ -517,6 +517,7 @@ pub unsafe extern "C" fn afl_custom_describe(
 mod tests {
     use smite_ir::Operation;
     use smite_ir::generators::OpenChannelGenerator;
+    use std::collections::HashSet;
     use std::ffi::CStr;
     use std::ptr;
 
@@ -592,9 +593,10 @@ mod tests {
     }
 
     #[test]
-    fn state_wrapper_returns_nonnull() {
-        let state = State::new(0);
-        assert!(!state.0.is_null());
+    fn init_returns_nonnull() {
+        let data = unsafe { afl_custom_init(ptr::null(), 0) };
+        assert!(!data.is_null());
+        unsafe { afl_custom_deinit(data) };
     }
 
     #[test]
@@ -708,8 +710,7 @@ mod tests {
     fn generator_config_limits_selection() {
         let mut state = MutatorState::new(8, Some(OsStr::new("OpenChannel, FundingFlow")))
             .expect("valid generator configuration");
-        let seen: std::collections::HashSet<_> =
-            (0..100).map(|_| state.choose_generator().name()).collect();
+        let seen: HashSet<_> = (0..100).map(|_| state.choose_generator().name()).collect();
         assert_eq!(seen, ["OpenChannel", "FundingFlow"].into());
     }
 
