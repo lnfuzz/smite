@@ -8,7 +8,7 @@
 //! never a `Violation` (e.g., transport failures, insufficient wallet funds,
 //! mutator-produced invalid commitments, undecodable harness input).
 
-use crate::bolt::{ChannelId, TemporaryChannelId};
+use crate::bolt::{ChannelId, ShortChannelId, TemporaryChannelId};
 use crate::invoice::InvoiceError;
 
 /// A detected misbehavior of the target under test.
@@ -64,6 +64,21 @@ pub enum Violation {
     /// - it reuses a per-commitment point from a previously revealed key.
     #[error("invalid channel_ready for channel_id {0}: {1}")]
     InvalidChannelReady(ChannelId, String),
+    /// The target's `channel_update` broke a BOLT 7 requirement, as judged by
+    /// [`crate::oracles::ChannelUpdateOracle`]. The reason names the breached
+    /// requirement, one of:
+    ///
+    /// - the signature is not valid for the target's `node_id`;
+    /// - the `chain_hash` is not that of the expected chain;
+    /// - the `short_channel_id` is neither an alias we sent nor the real
+    ///   `short_channel_id` of a tracked channel;
+    /// - the `must_be_one` bit of `message_flags` is not set;
+    /// - the `direction` bit of `channel_flags` does not name the target as
+    ///   the origin node;
+    /// - `htlc_minimum_msat` exceeds `htlc_maximum_msat`;
+    /// - or `htlc_maximum_msat` exceeds the channel capacity.
+    #[error("invalid channel_update for short_channel_id {0}: {1}")]
+    InvalidChannelUpdate(ShortChannelId, String),
 
     /// The target's invoice is not a valid any-amount regtest BOLT 11 invoice,
     /// as judged by [`crate::invoice::Invoice::decode`].

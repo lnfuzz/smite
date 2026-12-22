@@ -633,6 +633,34 @@ pub fn recv_channel_ready_fixture() -> (Fixture, PublicKey) {
     (fx, target_pcp)
 }
 
+/// A conforming `channel_update` the target signs for `short_channel_id`. Its
+/// `htlc_maximum_msat` fits the capacity of [`funded_open_channel`].
+pub fn target_channel_update(short_channel_id: ShortChannelId) -> ChannelUpdate {
+    let context = sample_context();
+    let local_pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &context.local_node_secret);
+    let target_is_node_1 = context.target_pubkey.serialize() < local_pubkey.serialize();
+
+    let mut update = ChannelUpdate {
+        signature: Signature::from_compact(&[0; 64]).expect("zero signature parses"),
+        chain_hash: context.chain_hash,
+        short_channel_id,
+        timestamp: 1_715_000_000,
+        // `must_be_one`.
+        message_flags: 1,
+        // The `direction` bit is 0 if the target is `node_id_1`.
+        channel_flags: u8::from(!target_is_node_1),
+        cltv_expiry_delta: 144,
+        htlc_minimum_msat: 1_000,
+        fee_base_msat: 1_000,
+        fee_proportional_millionths: 100,
+        htlc_maximum_msat: 5_000_000_000,
+        extra: Vec::new(),
+    };
+    // `sample_context`'s target pubkey.
+    update.sign(&sample_secret_key(1));
+    update
+}
+
 /// The `open_channel` of the funding flow, with all six pubkeys derived from
 /// [`opener_funding_sk`].
 pub fn funded_open_channel() -> SampleOpenChannel {
