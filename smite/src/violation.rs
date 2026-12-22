@@ -75,4 +75,10 @@ pub enum Violation {
     /// - it names a `channel_id` we have no channel tracked for.
     #[error("invalid revoke_and_ack for channel_id {0}: {1}")]
     InvalidRevokeAndAck(ChannelId, String),
+
+    /// The target's `shutdown` broke a BOLT 2 requirement, as judged by
+    /// [`crate::oracles::ShutdownOracle`]. The reason names the breached
+    /// requirement: it names a `channel_id` we have no channel tracked for.
+    #[error("invalid shutdown for channel_id {0}: {1}")]
+    InvalidShutdown(ChannelId, String),
 }
