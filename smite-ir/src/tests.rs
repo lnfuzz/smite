@@ -521,6 +521,49 @@ fn display_build_announcement_signatures_program() {
 }
 
 #[test]
+fn display_build_query_short_channel_ids_program() {
+    let scid = ShortChannelId::new(538_532, 845, 1);
+    let instructions = vec![
+        Instruction {
+            operation: Operation::LoadChainHashFromContext,
+            inputs: vec![],
+        },
+        Instruction {
+            operation: Operation::LoadShortChannelId(scid.as_u64()),
+            inputs: vec![],
+        },
+        Instruction {
+            operation: Operation::BuildQueryShortChannelIds,
+            inputs: vec![0, 1],
+        },
+        Instruction {
+            operation: Operation::SendMessage,
+            inputs: vec![2],
+        },
+    ];
+
+    let program = Program { instructions };
+    let text = program.to_string();
+    let lines: Vec<&str> = text.lines().collect();
+
+    let expected: Vec<String> = vec![
+        "v0 = LoadChainHashFromContext()".into(),
+        format!("v1 = LoadShortChannelId({scid})"),
+        "v2 = BuildQueryShortChannelIds(v0, v1)".into(),
+        "SendMessage(v2)".into(),
+    ];
+    assert_eq!(lines.len(), expected.len(), "line count mismatch");
+    for (i, (got, want)) in lines.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(got, want, "line {i} mismatch");
+    }
+
+    // Verify the program survives a postcard round-trip.
+    let bytes = postcard::to_allocvec(&program).expect("postcard serialization");
+    let decoded: Program = postcard::from_bytes(&bytes).expect("postcard deserialization");
+    assert_eq!(program, decoded);
+}
+
+#[test]
 fn display_send_and_recv_channel_ready_program() {
     let scid = ShortChannelId::new(936_450, 1_346, 5);
     let instructions = vec![

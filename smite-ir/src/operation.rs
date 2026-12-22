@@ -195,6 +195,16 @@ pub enum Operation {
     ///   6: `bitcoin_sk_1`     (`PrivateKey`) -- our bitcoin signing key
     ///   7: `bitcoin_key_2`    (`Point`)      -- target's bitcoin public key
     BuildAnnouncementSignatures,
+    /// Build a `query_short_channel_ids` message (BOLT 7, type 261).
+    ///
+    /// Queries a single `short_channel_id`, using `encoding_type` 0
+    /// (uncompressed) and no `query_flags`, which asks for all of the
+    /// channel's gossip.
+    ///
+    /// Inputs (2):
+    ///   0: `chain_hash`       (`ChainHash`)
+    ///   1: `short_channel_id` (`ShortChannelId`)
+    BuildQueryShortChannelIds,
 
     // -- Act: side effects against the target --
     /// Send an encoded message over the connection.
@@ -640,6 +650,7 @@ impl fmt::Display for Operation {
             ),
             Self::BuildChannelUpdate => write!(f, "BuildChannelUpdate"),
             Self::BuildAnnouncementSignatures => write!(f, "BuildAnnouncementSignatures"),
+            Self::BuildQueryShortChannelIds => write!(f, "BuildQueryShortChannelIds"),
             Self::SendMessage => write!(f, "SendMessage"),
             Self::SendOpenChannel => write!(f, "SendOpenChannel"),
             Self::SendFundingCreated => write!(f, "SendFundingCreated"),
@@ -699,7 +710,8 @@ impl Operation {
             Self::BuildChannelAnnouncement
             | Self::BuildNodeAnnouncement { .. }
             | Self::BuildChannelUpdate
-            | Self::BuildAnnouncementSignatures => Some(VariableType::Message),
+            | Self::BuildAnnouncementSignatures
+            | Self::BuildQueryShortChannelIds => Some(VariableType::Message),
             Self::SendMessage
             | Self::SendChannelReady { .. }
             | Self::SendUpdateAddHtlc
@@ -822,6 +834,10 @@ impl Operation {
                 VariableType::PrivateKey,     // bitcoin_sk_1 (our bitcoin signing key)
                 VariableType::Point,          // bitcoin_key_2 (target's bitcoin public key)
             ],
+            Self::BuildQueryShortChannelIds => vec![
+                VariableType::ChainHash,      // chain_hash
+                VariableType::ShortChannelId, // short_channel_id
+            ],
             Self::SendMessage => vec![VariableType::Message],
             Self::SendOpenChannel => vec![VariableType::OpenChannelMessage],
             Self::SendFundingCreated => vec![
@@ -899,6 +915,7 @@ impl Operation {
             | Self::BuildNodeAnnouncement { .. }
             | Self::BuildChannelUpdate
             | Self::BuildAnnouncementSignatures
+            | Self::BuildQueryShortChannelIds
             | Self::SendMessage
             | Self::SendOpenChannel
             | Self::SendFundingCreated
@@ -958,6 +975,7 @@ impl Operation {
             | Self::BuildNodeAnnouncement { .. }
             | Self::BuildChannelUpdate
             | Self::BuildAnnouncementSignatures
+            | Self::BuildQueryShortChannelIds
             | Self::LookupShortChannelId => false,
             Self::CreateFundingTransaction
             | Self::SendMessage
@@ -1016,6 +1034,7 @@ impl Operation {
             | Self::BuildNodeAnnouncement { .. }
             | Self::BuildChannelUpdate
             | Self::BuildAnnouncementSignatures
+            | Self::BuildQueryShortChannelIds
             | Self::SendMessage
             | Self::SendOpenChannel
             | Self::SendChannelReady { .. }
@@ -1089,6 +1108,7 @@ impl Operation {
             | Self::BuildChannelAnnouncement
             | Self::BuildChannelUpdate
             | Self::BuildAnnouncementSignatures
+            | Self::BuildQueryShortChannelIds
             | Self::SendMessage
             | Self::SendOpenChannel
             | Self::SendFundingCreated
