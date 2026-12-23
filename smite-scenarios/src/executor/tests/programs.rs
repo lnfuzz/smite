@@ -9,7 +9,8 @@
 
 use super::harness::{
     PointSource, SampleOpenChannel, SampleUpdateAddHtlc, TEMPORARY_CHANNEL_ID, acceptor_funding_sk,
-    funded_open_channel, opener_funding_sk, second_funded_open_channel,
+    funded_open_channel, opener_funding_sk, sample_secret_key, sample_update_add_htlc,
+    second_funded_open_channel,
 };
 use crate::executor::*;
 use smite_ir::Instruction;
@@ -372,7 +373,10 @@ pub fn recv_channel_ready_program(confirmations: u8) -> Program {
 /// Sends a `channel_ready` without an alias on the `ChannelId` variable
 /// `channel_id`.
 pub fn send_channel_ready(b: &mut ProgramBuilder, channel_id: usize) {
-    let privkey = b.append(Operation::LoadPrivateKey([0x07; 32]), &[]);
+    let privkey = b.append(
+        Operation::LoadPrivateKey(sample_secret_key(11).secret_bytes()),
+        &[],
+    );
     let point = b.append(Operation::DerivePoint, &[privkey]);
     let alias = b.append(Operation::LoadShortChannelId(0), &[]);
     b.append(
@@ -381,6 +385,18 @@ pub fn send_channel_ready(b: &mut ProgramBuilder, channel_id: usize) {
         },
         &[channel_id, point, alias],
     );
+}
+
+/// A program that funds a channel, mines to its `minimum_depth`, sends
+/// [`send_channel_ready`]'s `channel_ready`, and receives the target's.
+pub fn exchange_channel_ready_program() -> Program {
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_channel_ready(&mut b, funded.channel_id);
+    b.append(Operation::RecvChannelReady, &[]);
+
+    b.build()
 }
 
 // -- shutdown --
@@ -512,6 +528,74 @@ pub const UPDATE_FEE_FEERATE_PER_KW: u32 = 5_000;
 pub fn send_update_fee(b: &mut ProgramBuilder, channel_id: usize) {
     let feerate_per_kw = b.append(Operation::LoadFeeratePerKw(UPDATE_FEE_FEERATE_PER_KW), &[]);
     b.append(Operation::SendUpdateFee, &[channel_id, feerate_per_kw]);
+}
+
+// -- Commitment dance --
+
+/// Sends `revoke_and_ack` on the `ChannelId` variable `channel_id`, revealing
+/// `per_commitment_secret` and the point of `next_per_commitment_secret`.
+/// Returns the `SendRevokeAndAck` instruction.
+pub fn send_revoke_and_ack(
+    b: &mut ProgramBuilder,
+    channel_id: usize,
+    per_commitment_secret: SecretKey,
+    next_per_commitment_secret: SecretKey,
+) -> usize {
+    let secret = b.append(
+        Operation::LoadPrivateKey(per_commitment_secret.secret_bytes()),
+        &[],
+    );
+    let next_secret = b.append(
+        Operation::LoadPrivateKey(next_per_commitment_secret.secret_bytes()),
+        &[],
+    );
+    let next_point = b.append(Operation::DerivePoint, &[next_secret]);
+    b.append(
+        Operation::SendRevokeAndAck,
+        &[channel_id, secret, next_point],
+    )
+}
+
+/// Funds [`funded_open_channel`], exchanges `channel_ready`, and adds
+/// [`sample_update_add_htlc`] to the target's commitment with a
+/// `commitment_signed`.
+pub fn sign_sample_htlc(b: &mut ProgramBuilder) -> FundedChannel {
+    let funded = establish_channel(b, 6);
+    send_channel_ready(b, funded.channel_id);
+    send_update_add_htlc(b, funded.channel_id, &sample_update_add_htlc());
+    b.append(Operation::SendCommitmentSigned, &[funded.channel_id]);
+
+    funded
+}
+
+/// Runs [`sign_sample_htlc`], then sends the `revoke_and_ack` revoking
+/// commitment 0, which reveals `sample_pubkey(12)` and irrevocably commits the
+/// HTLC once the target's `revoke_and_ack` and `commitment_signed` arrive.
+pub fn commit_sample_htlc(b: &mut ProgramBuilder) -> FundedChannel {
+    let funded = sign_sample_htlc(b);
+    send_revoke_and_ack(
+        b,
+        funded.channel_id,
+        opener_funding_sk(),
+        sample_secret_key(12),
+    );
+
+    funded
+}
+
+/// Runs [`commit_sample_htlc`], then sends the `revoke_and_ack` revoking
+/// commitment 1, which reveals `sample_pubkey(13)` and waits for the target to
+/// resolve the HTLC.
+pub fn resolve_sample_htlc(b: &mut ProgramBuilder) -> FundedChannel {
+    let funded = commit_sample_htlc(b);
+    send_revoke_and_ack(
+        b,
+        funded.channel_id,
+        sample_secret_key(11),
+        sample_secret_key(13),
+    );
+
+    funded
 }
 
 // -- Gossip --
