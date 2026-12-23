@@ -10,7 +10,7 @@ use super::*;
 use generators::{
     AnnouncementSignaturesGenerator, AnyGenerator, ChannelAnnouncementGenerator,
     ChannelReadyGenerator, ChannelUpdateGenerator, FundingCreatedGenerator, FundingFlowGenerator,
-    NodeAnnouncementGenerator, OpenChannelGenerator,
+    NodeAnnouncementGenerator, OpenChannelGenerator, ShutdownGenerator,
 };
 use minimizers::{CommonSubexpressionEliminator, DeadCodeEliminator, Minimizer};
 use mutators::{
@@ -1114,7 +1114,8 @@ fn any_generator_all_is_complete() {
             | AnyGenerator::OpenChannel(_)
             | AnyGenerator::FundingCreated(_)
             | AnyGenerator::ChannelReady(_)
-            | AnyGenerator::FundingFlow(_) => 8,
+            | AnyGenerator::FundingFlow(_)
+            | AnyGenerator::Shutdown(_) => 9,
         }
     };
     assert_eq!(AnyGenerator::ALL.len(), variant_count(AnyGenerator::ALL[0]));
@@ -1662,6 +1663,74 @@ fn generated_funding_flow_program_structure() {
     );
 }
 
+fn generate_shutdown_program(seed: u64) -> Program {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut builder = ProgramBuilder::new();
+    ShutdownGenerator.generate(&mut builder, &mut rng);
+    builder.build()
+}
+
+// If ShutdownGenerator completes without panicking, every instruction has
+// correct input types (enforced by ProgramBuilder::append).
+#[test]
+fn generated_shutdown_program_is_type_correct() {
+    for seed in 0..100 {
+        generate_shutdown_program(seed);
+    }
+}
+
+#[test]
+fn generated_shutdown_params_are_bounded() {
+    for seed in 0..100 {
+        assert_open_channel_params_are_bounded(&generate_shutdown_program(seed), false, seed);
+    }
+}
+
+#[test]
+fn generated_shutdown_program_structure() {
+    let program = generate_shutdown_program(0);
+    let ops: Vec<_> = program.instructions.iter().map(|i| &i.operation).collect();
+
+    // Must end with SendShutdown, RecvShutdown.
+    assert!(
+        matches!(ops[ops.len() - 2], Operation::SendShutdown),
+        "second-to-last instruction should be SendShutdown",
+    );
+    assert!(
+        matches!(ops[ops.len() - 1], Operation::RecvShutdown),
+        "last instruction should be RecvShutdown",
+    );
+
+    let recv_funding_signed = find_operation!(program, Operation::RecvFundingSigned);
+    let recv_channel_ready = find_operation!(program, Operation::RecvChannelReady);
+    let send_shutdown = find_operation!(program, Operation::SendShutdown);
+    assert!(
+        recv_channel_ready < send_shutdown,
+        "RecvChannelReady should precede SendShutdown",
+    );
+    assert_eq!(
+        program.instructions[send_shutdown].inputs[0], recv_funding_signed,
+        "shutdown should carry the channel_id funding_signed assigned",
+    );
+}
+
+// BOLT 2 rejects a shutdown with an empty scriptpubkey.
+#[test]
+fn generated_shutdown_scriptpubkey_is_not_empty() {
+    for seed in 0..100 {
+        let program = generate_shutdown_program(seed);
+        let send = &program.instructions[find_operation!(program, Operation::SendShutdown)];
+        match &program.instructions[send.inputs[1]].operation {
+            Operation::LoadShutdownScript(script) => assert_ne!(
+                *script,
+                ShutdownScriptVariant::Empty,
+                "seed {seed}: shutdown scriptpubkey must not be empty",
+            ),
+            op => panic!("seed {seed}: expected LoadShutdownScript, got {op}"),
+        }
+    }
+}
+
 fn generate_channel_announcement_program(seed: u64) -> Program {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut builder = ProgramBuilder::new();
@@ -2144,6 +2213,14 @@ fn generated_channel_ready_program_postcard_roundtrip() {
 #[test]
 fn generated_funding_flow_program_postcard_roundtrip() {
     let program = generate_funding_flow_program(42);
+    let bytes = postcard::to_allocvec(&program).expect("postcard serialization");
+    let decoded: Program = postcard::from_bytes(&bytes).expect("postcard deserialization");
+    assert_eq!(program, decoded);
+}
+
+#[test]
+fn generated_shutdown_program_postcard_roundtrip() {
+    let program = generate_shutdown_program(42);
     let bytes = postcard::to_allocvec(&program).expect("postcard serialization");
     let decoded: Program = postcard::from_bytes(&bytes).expect("postcard deserialization");
     assert_eq!(program, decoded);
