@@ -2193,6 +2193,52 @@ fn execute_recv_shutdown_already_recorded_is_noop() {
 }
 
 #[test]
+fn execute_recv_shutdown_second_reply() {
+    // Both `shutdown`s arrive while `RecvChannelReady` is waiting, so the
+    // second is judged where it is recorded, before `RecvShutdown` runs.
+    let channel_id = funding_channel_id();
+    let first = ShutdownScriptVariant::P2wpkh([0x11; 20]);
+    let second = ShutdownScriptVariant::P2wpkh([0x22; 20]);
+    let mut fx = recv_funding_signed_fixture()
+        .queue(&Message::Shutdown(Shutdown::for_channel(
+            channel_id,
+            first.encode(),
+        )))
+        .queue(&Message::Shutdown(Shutdown::for_channel(
+            channel_id,
+            second.encode(),
+        )))
+        .queue(&channel_ready_reply(sample_pubkey(7)));
+
+    let mut b = ProgramBuilder::new();
+    let funded = fund_channel(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+    send_channel_ready(&mut b, funded.channel_id);
+    send_shutdown(
+        &mut b,
+        funded.channel_id,
+        ShutdownScriptVariant::P2wpkh([0xab; 20]),
+    );
+    b.append(Operation::RecvChannelReady, &[]);
+    b.append(Operation::RecvShutdown, &[]);
+
+    let err = fx.run_err(&b.build());
+
+    let ExecuteError::Violation(Violation::InvalidShutdown(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, channel_id);
+    assert_eq!(
+        reason,
+        "second shutdown: one was already received for this channel"
+    );
+    assert_eq!(
+        fx.channel_state(&channel_id).received_shutdown_script,
+        Some(first.encode())
+    );
+}
+
+#[test]
 fn execute_recv_shutdown_two_channels_in_arrival_order() {
     let channel_id = funding_channel_id();
     let other = second_funding_channel_id();
@@ -2436,6 +2482,49 @@ fn execute_recv_shutdown_our_outstanding_update() {
     );
     assert_eq!(state.received_shutdown_script, Some(target_script.encode()));
     assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_recv_shutdown_unknown_channel() {
+    let (fx, _) = recv_channel_ready_fixture();
+    let unknown = ChannelId::new([0x7a; 32]);
+    let script = ShutdownScriptVariant::P2wpkh([0xcd; 20]);
+    // A `shutdown` is judged against its channel, so one for a channel we never
+    // tracked is a violation.
+    let mut fx = fx.queue(&Message::Shutdown(Shutdown::for_channel(
+        unknown,
+        script.encode(),
+    )));
+
+    let err = fx.run_err(&recv_shutdown_program(funding_channel_id(), script));
+
+    let ExecuteError::Violation(Violation::InvalidShutdown(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, unknown);
+    assert_eq!(reason, "unknown channel_id: no channel is tracked for it");
+}
+
+#[test]
+fn execute_recv_shutdown_unfunded_channel() {
+    // The target answers our `funding_created` with a `shutdown` instead of
+    // the `funding_signed` that funds the channel.
+    let err = Fixture::new()
+        .queue(&Message::AcceptChannel(funded_accept_channel()))
+        .queue(&Message::Shutdown(Shutdown::for_channel(
+            funding_channel_id(),
+            ShutdownScriptVariant::P2wpkh([0xcd; 20]).encode(),
+        )))
+        .run_err(&fund_channel_program());
+
+    let ExecuteError::Violation(Violation::InvalidShutdown(id, reason)) = &err else {
+        panic!("unexpected error: {err:?}");
+    };
+    assert_eq!(*id, funding_channel_id());
+    assert_eq!(
+        reason,
+        "unfunded channel: no funding_signed was received for it"
+    );
 }
 
 #[test]
