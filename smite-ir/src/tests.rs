@@ -1714,21 +1714,44 @@ fn generated_shutdown_program_structure() {
     );
 }
 
-// BOLT 2 rejects a shutdown with an empty scriptpubkey.
+// BOLT 2 requires shutdown to carry the non-empty upfront_shutdown_script sent
+// in open_channel, and otherwise any non-empty scriptpubkey.
 #[test]
-fn generated_shutdown_scriptpubkey_is_not_empty() {
+fn generated_shutdown_carries_a_valid_scriptpubkey() {
+    let mut saw_upfront = false;
+    let mut saw_fresh = false;
     for seed in 0..100 {
         let program = generate_shutdown_program(seed);
+        let build = &program.instructions[find_operation!(program, Operation::BuildOpenChannel)];
+        let upfront_idx = build.inputs[18];
+        let Operation::LoadShutdownScript(upfront) = &program.instructions[upfront_idx].operation
+        else {
+            panic!("seed {seed}: input 18 should be LoadShutdownScript");
+        };
+
         let send = &program.instructions[find_operation!(program, Operation::SendShutdown)];
-        match &program.instructions[send.inputs[1]].operation {
-            Operation::LoadShutdownScript(script) => assert_ne!(
-                *script,
-                ShutdownScriptVariant::Empty,
-                "seed {seed}: shutdown scriptpubkey must not be empty",
-            ),
-            op => panic!("seed {seed}: expected LoadShutdownScript, got {op}"),
+        let script_idx = send.inputs[1];
+        let Operation::LoadShutdownScript(script) = &program.instructions[script_idx].operation
+        else {
+            panic!("seed {seed}: shutdown scriptpubkey should be LoadShutdownScript");
+        };
+
+        assert_ne!(
+            *script,
+            ShutdownScriptVariant::Empty,
+            "seed {seed}: shutdown scriptpubkey must not be empty",
+        );
+        if *upfront == ShutdownScriptVariant::Empty {
+            saw_fresh = true;
+        } else {
+            saw_upfront = true;
+            assert_eq!(
+                script_idx, upfront_idx,
+                "seed {seed}: shutdown should carry the upfront shutdown script",
+            );
         }
     }
+    assert!(saw_upfront && saw_fresh, "seeds should cover both cases");
 }
 
 fn generate_channel_announcement_program(seed: u64) -> Program {

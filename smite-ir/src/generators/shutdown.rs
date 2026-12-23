@@ -25,14 +25,17 @@ impl Generator for ShutdownGenerator {
     fn generate(&self, builder: &mut ProgramBuilder, rng: &mut impl Rng) {
         let funding = append_funding_flow(builder, rng, false);
 
-        // BOLT 2 rejects a `shutdown` with an empty `scriptpubkey`.
-        let variant = loop {
-            let variant = ShutdownScriptVariant::random(rng);
-            if variant != ShutdownScriptVariant::Empty {
-                break variant;
-            }
-        };
-        let scriptpubkey = builder.append(Operation::LoadShutdownScript(variant), &[]);
+        // BOLT 2 requires `shutdown` to carry the upfront shutdown script, if
+        // one was sent, and rejects an empty `scriptpubkey`.
+        let scriptpubkey = funding.upfront_shutdown_script.unwrap_or_else(|| {
+            let variant = loop {
+                let variant = ShutdownScriptVariant::random(rng);
+                if variant != ShutdownScriptVariant::Empty {
+                    break variant;
+                }
+            };
+            builder.append(Operation::LoadShutdownScript(variant), &[])
+        });
 
         // Build and send shutdown.
         builder.append(Operation::SendShutdown, &[funding.channel_id, scriptpubkey]);
