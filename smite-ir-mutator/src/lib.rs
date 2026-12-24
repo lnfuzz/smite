@@ -16,6 +16,11 @@
 //! - `AFL_FRAMESHIFT_DISABLE=1` -- disable AFL++'s `FrameShift` analysis that
 //!   bypasses our custom mutators. This was an AFL++ bug fixed upstream in
 //!   commit eddb2701b022351fb34b696ccf923bb856e9d953.
+//! - `SMITE_IR_GENERATORS=OpenChannel,FundingFlow` -- optional comma-separated,
+//!   case-sensitive allowlist of generators. Accepted names are
+//!   `AnnouncementSignatures`, `ChannelAnnouncement`, `ChannelUpdate`,
+//!   `NodeAnnouncement`, `OpenChannel`, `FundingCreated`, `ChannelReady`, and
+//!   `FundingFlow`. When unset, all generators are enabled.
 //!
 //! # Logging
 //!
@@ -33,9 +38,11 @@
 //! pointer to that `Vec<u8>` along with its length. AFL++ never saves the
 //! pointer across calls, so we're safe to reuse the buffer for the next input.
 
+use std::ffi::OsStr;
 use std::os::raw::{c_char, c_uint, c_void};
 use std::slice;
 
+use rand::distr::weighted::WeightedIndex;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 
@@ -53,6 +60,9 @@ use smite_ir::{Generator, Mutator, Program, ProgramBuilder};
 /// destroyed by [`afl_custom_deinit`].
 struct MutatorState {
     rng: SmallRng,
+    /// Generators enabled for fresh programs and generator insertion.
+    generators: Vec<AnyGenerator>,
+    generator_weights: WeightedIndex<u32>,
     /// Reusable buffer for serialized mutated programs. The pointer to its
     /// contents is what we hand back to AFL++ when it requests an input.
     out_buf: Vec<u8>,
@@ -67,21 +77,60 @@ struct MutatorState {
 }
 
 impl MutatorState {
-    fn new(seed: u32) -> Self {
-        Self {
+    fn new(seed: u32, configured: Option<&OsStr>) -> Result<Self, String> {
+        let generators = if let Some(value) = configured {
+            let value = value
+                .to_str()
+                .ok_or("SMITE_IR_GENERATORS must be valid UTF-8")?;
+            let mut selected: Vec<AnyGenerator> = Vec::new();
+            for name in value.split(',').map(str::trim) {
+                if name.is_empty() {
+                    return Err("SMITE_IR_GENERATORS contains an empty generator name".to_string());
+                }
+                let Some(&generator) = AnyGenerator::ALL.iter().find(|g| g.name() == name) else {
+                    let valid = AnyGenerator::ALL
+                        .iter()
+                        .map(AnyGenerator::name)
+                        .collect::<Vec<_>>();
+                    return Err(format!(
+                        "unknown generator '{name}' in SMITE_IR_GENERATORS; valid generators: {}",
+                        valid.join(", ")
+                    ));
+                };
+                if selected.iter().any(|g| g.name() == name) {
+                    return Err(format!(
+                        "duplicate generator '{name}' in SMITE_IR_GENERATORS"
+                    ));
+                }
+                selected.push(generator);
+            }
+            selected
+        } else {
+            AnyGenerator::ALL.to_vec()
+        };
+        let generator_weights = WeightedIndex::new(generators.iter().map(AnyGenerator::weight))
+            .map_err(|error| format!("invalid generator weights: {error}"))?;
+        Ok(Self {
             rng: SmallRng::seed_from_u64(u64::from(seed)),
+            generators,
+            generator_weights,
             out_buf: Vec::new(),
             trim: None,
             description: Vec::new(),
             last_sequence: vec!["init"],
-        }
+        })
+    }
+
+    fn choose_generator(&mut self) -> AnyGenerator {
+        self.generators[self.rng.sample(&self.generator_weights)]
     }
 
     /// Generates a fresh program from scratch by delegating to one of the
     /// registered generators, picked by weight.
     fn generate_fresh(&mut self) -> Program {
         let mut builder = ProgramBuilder::new();
-        AnyGenerator::choose(&mut self.rng).generate(&mut builder, &mut self.rng);
+        self.choose_generator()
+            .generate(&mut builder, &mut self.rng);
         self.last_sequence.clear();
         self.last_sequence.push("fresh");
         builder.build()
@@ -135,7 +184,7 @@ impl MutatorState {
                 "instr-reorder",
             ),
             4 => {
-                let mutator = GeneratorInsertionMutator::new(AnyGenerator::choose(&mut self.rng));
+                let mutator = GeneratorInsertionMutator::new(self.choose_generator());
                 (mutator.mutate(program, &mut self.rng), "gen-insert")
             }
             _ => unreachable!("random_range() bound out of sync with match arms"),
@@ -211,12 +260,20 @@ fn warn_on_unset_afl_env() {
 /// Panics if `RUST_LOG` is set and `simple_logger` fails to initialize.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afl_custom_init(_afl: *const c_void, seed: c_uint) -> *mut c_void {
+    let configured = std::env::var_os("SMITE_IR_GENERATORS");
+    let state = match MutatorState::new(seed, configured.as_deref()) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("[smite-ir-mutator] fatal: invalid generator configuration: {error}");
+            std::process::exit(1);
+        }
+    };
     #[cfg(not(test))]
     warn_on_unset_afl_env();
     if std::env::var_os("RUST_LOG").is_some() {
         simple_logger::init_with_env().expect("logger initializes");
     }
-    Box::into_raw(Box::new(MutatorState::new(seed))).cast::<c_void>()
+    Box::into_raw(Box::new(state)).cast::<c_void>()
 }
 
 /// Frees the [`MutatorState`] previously returned by [`afl_custom_init`].
@@ -460,18 +517,20 @@ pub unsafe extern "C" fn afl_custom_describe(
 mod tests {
     use smite_ir::Operation;
     use smite_ir::generators::OpenChannelGenerator;
+    use std::collections::HashSet;
     use std::ffi::CStr;
     use std::ptr;
 
     use super::*;
 
-    /// RAII wrapper that calls `afl_custom_init` on construction and
-    /// `afl_custom_deinit` on drop.
+    /// RAII wrapper around a test-owned mutator state. Constructing the state
+    /// directly keeps unrelated tests independent of the process environment.
     struct State(*mut c_void);
 
     impl State {
         fn new(seed: u32) -> Self {
-            Self(unsafe { afl_custom_init(ptr::null(), seed) })
+            let state = Box::new(MutatorState::new(seed, None).expect("valid defaults"));
+            Self(Box::into_raw(state).cast::<c_void>())
         }
     }
 
@@ -535,8 +594,9 @@ mod tests {
 
     #[test]
     fn init_returns_nonnull() {
-        let state = State::new(0);
-        assert!(!state.0.is_null());
+        let data = unsafe { afl_custom_init(ptr::null(), 0) };
+        assert!(!data.is_null());
+        unsafe { afl_custom_deinit(data) };
     }
 
     #[test]
@@ -618,7 +678,7 @@ mod tests {
     #[test]
     fn mutate_stacked_records_only_applied_mutations() {
         // Only gen-insert applies to an empty program, so it must come first.
-        let mut state = MutatorState::new(8);
+        let mut state = MutatorState::new(8, None).expect("valid defaults");
         for _ in 0..50 {
             let mut program = ProgramBuilder::new().build();
             state.mutate_stacked(&mut program);
@@ -628,8 +688,47 @@ mod tests {
     }
 
     #[test]
+    fn generator_config_rejects_invalid_lists() {
+        for value in [
+            "",
+            "  ",
+            ",OpenChannel",
+            "OpenChannel,",
+            "OpenChannel,,FundingFlow",
+            "OpenChannel,Unknown",
+            "OpenChannel, OpenChannel",
+            "openchannel",
+        ] {
+            assert!(
+                MutatorState::new(8, Some(OsStr::new(value))).is_err(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generator_config_limits_selection() {
+        let mut state = MutatorState::new(8, Some(OsStr::new("OpenChannel, FundingFlow")))
+            .expect("valid generator configuration");
+        let seen: HashSet<_> = (0..100).map(|_| state.choose_generator().name()).collect();
+        assert_eq!(seen, ["OpenChannel", "FundingFlow"].into());
+    }
+
+    #[test]
+    fn default_generator_selection_matches_original_sequence() {
+        let mut state = MutatorState::new(8, None).expect("valid defaults");
+        let mut rng = SmallRng::seed_from_u64(8);
+        for _ in 0..100 {
+            assert_eq!(
+                state.choose_generator().name(),
+                AnyGenerator::choose(&mut rng).name()
+            );
+        }
+    }
+
+    #[test]
     fn mutate_stacked_never_returns_the_parent() {
-        let mut state = MutatorState::new(9);
+        let mut state = MutatorState::new(9, None).expect("valid defaults");
         for _ in 0..5000 {
             let parent = state.generate_fresh();
             let mut program = parent.clone();
