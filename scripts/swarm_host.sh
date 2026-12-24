@@ -117,6 +117,11 @@ if [ -z "${SWARM_IN_GROUPS:-}" ]; then
     exec sg docker -c "sg kvm -c $(printf '%q' "bash $self")"
 fi
 
+if pgrep -f "^$AFL/" >/dev/null; then
+    echo "AFL++ is already running from $AFL. Stop it first: pkill -f '^$AFL/'"
+    exit 1
+fi
+
 exec > >(tee -a "$LOG") 2>&1
 trap 'echo "FAILED at line $LINENO. Log: $LOG"' ERR
 case "$1" in

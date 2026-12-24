@@ -27,7 +27,10 @@ standard library; matplotlib is optional and adds a plot.
                                 --smite-dir DIR --trials 8 --hours 6
     swarm_experiment.py analyze --out OUT
 
-`run` skips finished campaigns, so it can be stopped and started again.
+`run` skips finished campaigns, so it can be stopped and started again. A
+campaign with a runner that hangs or dies is thrown away and repeated with new
+AFL++ seeds. The report counts these repeats per arm, because a hang that one
+arm causes more often than another would bias the comparison.
 """
 
 import argparse
@@ -61,6 +64,9 @@ COMPARISONS = [
     ("base-oneway", "swarm-oneway", "generators only"),
     ("base-full", "swarm-oneway", "swarm vs. today's campaign"),
 ]
+ATTEMPTS = 3
+# A hung QEMU-Nyx prints the same warning forever; a healthy 6 h log stays far below this.
+MAX_LOG_BYTES = 50_000_000
 SCHEDULES = ["explore", "fast", "coe", "lin", "quad", "exploit", "rare"]
 
 
@@ -85,6 +91,14 @@ def swarm_sets(trial, runners, seed):
             continue
         sets.extend(pair)
     return sets
+
+
+def attempt_seeds(campaign, runners, attempt):
+    """The planned AFL++ seeds, or fresh ones when a campaign is repeated."""
+    if attempt == 1:
+        return campaign["afl_seeds"]
+    rng = random.Random(f"{campaign['afl_seeds']}/{attempt}")
+    return [rng.randrange(1, 2**31) for _ in range(runners)]
 
 
 def make_plan(trials, runners, seed, arms):
@@ -152,6 +166,7 @@ def runner_command(args, campaign, runner, afl_out, seeds):
         AFL_NO_COLOR="1",
         AFL_FORKSRV_INIT_TMOUT="1800000",
         AFL_TESTCACHE_SIZE="50",
+        AFL_HANG_TMOUT=str(2 * args.exec_timeout),
     )
     env["AFL_SYNC_TIME"] = str(args.sync_minutes)
     if campaign["oneway"] and runner != 0:
@@ -165,6 +180,9 @@ def runner_command(args, campaign, runner, afl_out, seeds):
         "-M" if runner == 0 else "-S", str(runner),
         "-s", str(campaign["afl_seeds"][runner]),
         "-V", str(int(args.hours * 3600)),
+        # Without -t each runner derives its own limit from the trivial seed,
+        # which is too short for real programs and differs between runners.
+        "-t", str(args.exec_timeout),
         *flags, "--", str(args.sharedir),
     ]  # fmt: skip
     return cmd, env
@@ -211,6 +229,45 @@ def snapshot(afl_out, dest, runners, elapsed):
             out.write_bytes(gzip.compress(bitmap.read_bytes(), 1))
 
 
+class CampaignFailed(Exception):
+    """A runner hung, died or never started."""
+
+
+def check_runners(args, work, procs, elapsed):
+    """Raises CampaignFailed when a runner hangs or died."""
+    for r, p in enumerate(procs):
+        if p.poll() is not None:
+            if p.returncode != 0:
+                raise CampaignFailed(f"runner {r} exited with code {p.returncode}")
+            continue
+        size = (work / f"runner-{r}.log").stat().st_size
+        if size > MAX_LOG_BYTES:
+            raise CampaignFailed(f"runner {r} hangs: its log grew to {size // 10**6} MB")
+        # The main replays the secondaries' queues after -V (AFL_FINAL_SYNC),
+        # and AFL++ need not update its files while it does.
+        if r == 0 and elapsed > args.hours * 3600:
+            limit = 3600
+        else:
+            limit = args.stall_seconds
+        files = [work / "afl-out" / str(r) / f for f in ("fuzzer_stats", "plot_data")]
+        idle = time.time() - max(f.stat().st_mtime for f in files if f.exists())
+        if idle > limit:
+            raise CampaignFailed(f"runner {r} hangs: no progress for {idle:.0f}s")
+
+
+def set_aside(work):
+    """Keeps the logs and stats of a failed campaign, without its bulk."""
+    shutil.rmtree(work / "afl-out" / "workdir", ignore_errors=True)
+    for log in work.glob("runner-*.log"):
+        if log.stat().st_size > 1_000_000:
+            os.truncate(log, 1_000_000)
+    n = 1
+    while (dest := work.with_name(work.name.replace(".partial", f".failed-{n}"))).exists():
+        n += 1
+    work.rename(dest)
+    return dest
+
+
 def kill_group(proc, sig):
     try:
         os.killpg(proc.pid, sig)
@@ -221,7 +278,7 @@ def kill_group(proc, sig):
 def run_campaign(args, campaign, final_dir, seeds):
     work = final_dir.with_name(final_dir.name + ".partial")
     if work.exists():
-        shutil.rmtree(work)
+        set_aside(work)
     afl_out = work / "afl-out"
     afl_out.mkdir(parents=True)
     (work / "campaign.json").write_text(json.dumps(campaign, indent=2))
@@ -249,25 +306,20 @@ def run_campaign(args, campaign, final_dir, seeds):
         while not all((afl_out / str(r) / "fuzzer_stats").exists() for r in range(args.runners)):
             dead = [r for r, p in enumerate(procs) if p.poll() is not None]
             if dead or time.time() > deadline:
-                raise RuntimeError(f"runners did not start (exited: {dead}), see {work}")
+                raise CampaignFailed(f"runners did not start (exited: {dead})")
             time.sleep(1)
 
         start = time.time()
         next_snap = 0.0
-        # -V ends the runners. The main then replays the secondaries' queues
-        # (AFL_FINAL_SYNC), which the margin has to cover.
-        limit = args.hours * 3600 + 3600
+        # -V ends the runners.
         while any(p.poll() is None for p in procs):
             elapsed = time.time() - start
+            check_runners(args, work, procs, elapsed)
             if elapsed >= next_snap:
                 snapshot(afl_out, work / "bitmaps", args.runners, elapsed)
                 next_snap += args.snapshot_seconds
-            if elapsed > limit:
-                raise RuntimeError(f"runners did not stop after {limit:.0f}s, see {work}")
             time.sleep(1)
-        failed = [r for r, p in enumerate(procs) if p.returncode != 0]
-        if failed:
-            raise RuntimeError(f"runners {failed} exited with an error, see {work}")
+        check_runners(args, work, procs, args.hours * 3600)
         snapshot(afl_out, work / "bitmaps", args.runners, args.hours * 3600)
     finally:
         # QEMU shares each runner's process group and can outlive afl-fuzz.
@@ -292,9 +344,11 @@ def cmd_run(args):
         "trials": args.trials, "runners": args.runners, "hours": args.hours,
         "seed": args.seed, "arms": args.arms, "sync_minutes": args.sync_minutes,
         "cores": args.cores, "sharedir": str(args.sharedir),
+        "exec_timeout": args.exec_timeout,
     }  # fmt: skip
     saved = args.out / "settings.json"
-    if saved.exists():
+    finished = any((d / a).exists() for d in args.out.glob("trial-*") for a in ARMS)
+    if saved.exists() and finished:
         old = json.loads(saved.read_text())
         changed = [k for k in settings if k != "trials" and settings[k] != old.get(k)]
         if changed:
@@ -315,7 +369,16 @@ def cmd_run(args):
             print(f"{name}: already done", flush=True)
             continue
         print(f"{name}: started {time.strftime('%F %T')}", flush=True)
-        run_campaign(args, campaign, final_dir, seeds)
+        for attempt in range(1, ATTEMPTS + 1):
+            planned = attempt_seeds(campaign, args.runners, attempt)
+            try:
+                run_campaign(args, {**campaign, "afl_seeds": planned}, final_dir, seeds)
+                break
+            except CampaignFailed as error:
+                kept = set_aside(final_dir.with_name(final_dir.name + ".partial"))
+                print(f"{name}: attempt {attempt} failed, {error}. Kept in {kept}", flush=True)
+        else:
+            sys.exit(f"{name}: failed {ATTEMPTS} times, stopping")
 
 
 # ---------------------------------------------------------------- analyze
@@ -402,18 +465,19 @@ def cmd_analyze(args):
                 "main": curve[-1][2],
                 "crashes": sum(int(s.get("saved_crashes", 0)) for s in stats),
                 "main_imports": int(stats[0].get("corpus_imported", 0)),
+                "failed": len(list(trial_dir.glob(f"{arm}.failed-*"))),
                 "other_imports": sum(int(s.get("corpus_imported", 0)) for s in stats[1:]),
             }  # fmt: skip
             curves.setdefault(arm, []).append(curve)
             only[arm] = only.get(arm, 0) | union
 
     lines = ["# Baseline vs. swarm", "", f"{runners} runners, {settings['hours']} h per campaign.", ""]
-    lines += ["## Arms (medians)", "", "| Arm | Trials | Final union edges | Mean edges over time | Final edges on the main | Execs | Crashes saved | Imports: main / secondaries |", "|---|---|---|---|---|---|---|---|"]  # fmt: skip
+    lines += ["## Arms (medians)", "", "| Arm | Trials | Final union edges | Mean edges over time | Final edges on the main | Execs | Crashes saved | Imports: main / secondaries | Failed attempts (total) |", "|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
     for arm in arms:
         rows = [v for (_, a), v in data.items() if a == arm]
         if rows:
             med = lambda k: statistics.median(r[k] for r in rows)
-            lines.append(f"| {arm} | {len(rows)} | {med('final'):.0f} | {med('auc'):.0f} | {med('main'):.0f} | {med('execs'):.0f} | {med('crashes'):g} | {med('main_imports'):.0f} / {med('other_imports'):.0f} |")  # fmt: skip
+            lines.append(f"| {arm} | {len(rows)} | {med('final'):.0f} | {med('auc'):.0f} | {med('main'):.0f} | {med('execs'):.0f} | {med('crashes'):g} | {med('main_imports'):.0f} / {med('other_imports'):.0f} | {sum(r['failed'] for r in rows)} |")  # fmt: skip
 
     leaks = [f"{t} {a}" for (t, a), v in data.items() if a.endswith("-oneway") and v["other_imports"]]
     if leaks:
@@ -526,6 +590,8 @@ def main():
     run.add_argument("--seed-dir", type=Path)
     run.add_argument("--cores", type=lambda s: [int(c) for c in s.split(",")], default=[0, 1, 2, 3])
     run.add_argument("--sync-minutes", type=int, default=20, help="AFL_SYNC_TIME; AFL++ halves it for the main")
+    run.add_argument("--exec-timeout", type=int, default=2000, help="AFL++ -t in ms, as in smite-orchestrator.py")
+    run.add_argument("--stall-seconds", type=float, default=300, help="give up on a runner after this long without progress")
     run.add_argument("--snapshot-seconds", type=float, default=300)
     run.add_argument("--boot-timeout", type=float, default=1800)
     run.add_argument("--skip-preflight", action="store_true", help=argparse.SUPPRESS)
