@@ -21,7 +21,7 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: scripts/analysis/go.mod
-          cache-dependency-path: scripts/analysis/go.mod
+          cache-dependency-path: scripts/analysis/go.sum
 
       - name: Check Go formatting
         run: |
@@ -30,6 +30,9 @@ jobs:
             gofmt -d .
             exit 1
           fi
+
+      - name: Check Go module tidiness
+        run: go mod tidy -diff
 
       - name: Run go vet
         run: go vet ./...
