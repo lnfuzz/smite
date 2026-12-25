@@ -88,6 +88,9 @@ pub struct OpenChannelVars {
     pub funding_satoshis: usize,
     /// The `feerate_per_kw` the message was built with.
     pub feerate_per_kw: usize,
+    /// The `upfront_shutdown_script` the message was built with, unless it is
+    /// empty. BOLT 2 requires a later `shutdown` to carry this script.
+    pub upfront_shutdown_script: Option<usize>,
     /// The `SendOpenChannel` instruction, sequenced before receiving
     /// `accept_channel`.
     pub sent_open_channel: usize,
@@ -178,6 +181,7 @@ pub fn append_open_channel(
     let flags = if announce { ANNOUNCE_CHANNEL_FLAG } else { 0 };
     let channel_flags = builder.append(Operation::LoadU8(flags), &[]);
     let shutdown_script_variant = ShutdownScriptVariant::random(rng);
+    let upfront_shutdown_script_optout = shutdown_script_variant == ShutdownScriptVariant::Empty;
     let upfront_shutdown_script =
         builder.append(Operation::LoadShutdownScript(shutdown_script_variant), &[]);
     let channel_type = builder.append(Operation::LoadChannelType(variant), &[]);
@@ -214,6 +218,8 @@ pub fn append_open_channel(
         temporary_channel_id,
         funding_satoshis,
         feerate_per_kw,
+        upfront_shutdown_script: (!upfront_shutdown_script_optout)
+            .then_some(upfront_shutdown_script),
         sent_open_channel,
     }
 }

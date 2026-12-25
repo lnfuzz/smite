@@ -36,6 +36,8 @@ pub struct FundingFlowVars {
     pub funding_transaction: usize,
     /// The channel id returned by `funding_signed`.
     pub channel_id: usize,
+    /// The non-empty `upfront_shutdown_script` sent in `open_channel`, if any.
+    pub upfront_shutdown_script: Option<usize>,
 }
 
 /// Appends the complete v1 outbound channel funding flow to `builder`.
@@ -125,6 +127,7 @@ pub fn append_funding_flow(
         acceptor_funding_pubkey,
         funding_transaction,
         channel_id,
+        upfront_shutdown_script: open_channel.upfront_shutdown_script,
     }
 }
 
