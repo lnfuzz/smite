@@ -87,4 +87,9 @@ pub enum Violation {
     /// - updates are pending on our commitment.
     #[error("invalid shutdown for channel_id {0}: {1}")]
     InvalidShutdown(ChannelId, String),
+
+    /// The target's `announcement_signatures` broke a BOLT 7 requirement, as
+    /// judged by [`crate::oracles::AnnouncementSignaturesOracle`].
+    #[error("invalid announcement_signatures for channel_id {0}: {1}")]
+    InvalidAnnouncementSignatures(ChannelId, String),
 }

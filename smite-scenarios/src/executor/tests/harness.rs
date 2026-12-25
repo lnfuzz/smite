@@ -626,6 +626,30 @@ pub fn channel_ready_reply(second_per_commitment_point: PublicKey) -> Message {
     })
 }
 
+/// The target's `announcement_signatures` for the funding flow's channel.
+pub fn announcement_signatures_reply(short_channel_id: ShortChannelId) -> Message {
+    let context = sample_context();
+    let secp = Secp256k1::new();
+    let variables = [
+        Variable::ChannelId(funding_channel_id()),
+        Variable::Features(Vec::new()),
+        Variable::ChainHash(context.chain_hash),
+        Variable::ShortChannelId(short_channel_id),
+        Variable::PrivateKey(sample_secret_key(1).secret_bytes()),
+        Variable::Point(PublicKey::from_secret_key(
+            &secp,
+            &context.local_node_secret,
+        )),
+        Variable::PrivateKey(acceptor_funding_sk().secret_bytes()),
+        Variable::Point(PublicKey::from_secret_key(&secp, &opener_funding_sk())),
+    ]
+    .map(Some);
+    Message::AnnouncementSignatures(build_announcement_signatures(
+        &variables,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+    ))
+}
+
 /// The target's `revoke_and_ack` for the funding flow's channel, revealing
 /// `per_commitment_secret` of the commitment it revokes.
 pub fn revoke_and_ack_reply(

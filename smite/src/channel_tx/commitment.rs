@@ -302,7 +302,7 @@ impl ChannelConfig {
     }
 
     /// Returns the config for the given channel side.
-    fn party(&self, side: Side) -> &ChannelPartyConfig {
+    pub(crate) fn party(&self, side: Side) -> &ChannelPartyConfig {
         match side {
             Side::Opener => &self.opener,
             Side::Acceptor => &self.acceptor,
