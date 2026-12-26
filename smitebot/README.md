@@ -87,6 +87,17 @@ smitebot status <campaign-id> --summary
 - `--summary`: Print a one-shot text summary to the terminal instead of attaching to the live dashboard.
 - `<campaign-id>` is the directory name under `~/.smitebot/runs` (printed by `smitebot start`).
 
+### smitebot resume
+
+Resumes a stopped campaign in place. Each runner relaunches with `afl-fuzz -i -`, continuing from the queue already in its output directory; the Docker image, Nyx sharedir, and seed setup are reused from the original `start`, not rebuilt.
+
+```bash
+smitebot resume <campaign-id>
+```
+
+- `<campaign-id>` is the directory name under `~/.smitebot/runs` (printed by `smitebot start`).
+- Only a **stopped** campaign can be resumed. Campaigns started before resume existed (no stored config in `state.json`) cannot be resumed — start a fresh one.
+
 ### smitebot bench-exec
 
 Benchmarks Nyx execution speed by running a single input through the target's VM many times. Each execution is a snapshot restore plus one target run, so the results isolate VM/snapshot and target speed from AFL++'s mutation and scheduling overhead.

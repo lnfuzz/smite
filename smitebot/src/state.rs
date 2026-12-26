@@ -43,6 +43,11 @@ pub struct CampaignState {
     pub runners: Vec<RunnerState>,
     /// Path to the AFL++ source tree; used by `corpus minimize` to locate `afl-cmin`.
     pub aflpp_path: Option<PathBuf>,
+    /// The configuration this campaign was launched with, so `resume` can
+    /// rebuild the exact runner command line (strategy, `afl_env`, `afl_flags`).
+    /// `None` for campaigns started before `resume` existed; such campaigns
+    /// cannot be resumed.
+    pub config: Option<CampaignConfig>,
 }
 
 /// Lifecycle status of a campaign.
@@ -131,6 +136,7 @@ impl CampaignState {
             tmux_session,
             runners: Vec::new(),
             aflpp_path: Some(config.aflpp_path.clone()),
+            config: Some(config.clone()),
         }
     }
 
@@ -233,6 +239,7 @@ mod tests {
                 },
             ],
             aflpp_path: Some(PathBuf::from("/home/user/AFLplusplus")),
+            config: None,
         }
     }
 
@@ -255,6 +262,17 @@ mod tests {
         assert_eq!(loaded.tmux_session, state.tmux_session);
         assert_eq!(loaded.runners[0].name(), "0");
         assert_eq!(loaded.runners[1].pid, Some(1235));
+    }
+
+    #[test]
+    fn load_defaults_config_to_none_when_absent() {
+        // State files written before `resume` existed have no `config` key; they
+        // must still load (config defaults to None) so `stop`/`status`/`corpus`
+        // keep working on older campaigns.
+        let mut value = serde_json::to_value(sample_state()).unwrap();
+        value.as_object_mut().unwrap().remove("config");
+        let loaded: CampaignState = serde_json::from_value(value).unwrap();
+        assert!(loaded.config.is_none());
     }
 
     #[test]
