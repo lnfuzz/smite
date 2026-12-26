@@ -24,6 +24,13 @@ fn create_startup_complete_marker() {
 pub trait Runner {
     /// Initialize the runner
     fn new() -> Self;
+    /// Install the global `log` logger.
+    fn init_logging(&self) {
+        simple_logger::init_with_env().expect("logger not already set");
+    }
+    /// Make scenario panics (e.g. failed `expect()` calls) fail the test case
+    /// instead of passing for a hang.
+    fn report_panics(&self) {}
     /// Get the next fuzz input
     fn get_fuzz_input(&self) -> Vec<u8>;
     /// Fail the last test case
@@ -70,9 +77,20 @@ impl Runner for LocalRunner {
     }
 }
 
+/// Fails the test case with `message` through `fail`, the backend's C entry point.
+#[cfg(feature = "nyx")]
+fn fail_with(fail: unsafe extern "C" fn(*const std::ffi::c_char), message: &str) {
+    let c_message = std::ffi::CString::new(message).unwrap_or_default();
+    // SAFETY: `fail` expects a null-terminated C string, which CString
+    // guarantees. The pointer is valid for the duration of the call.
+    unsafe { fail(c_message.as_ptr()) }
+}
+
 #[cfg(feature = "nyx")]
 pub struct NyxRunner {
     max_input_size: usize,
+    /// `SMITE_NYX_LOG` is set: logs go to the host through `nyx_log`.
+    forward_logs: bool,
 }
 
 #[cfg(feature = "nyx")]
@@ -82,11 +100,31 @@ impl Runner for NyxRunner {
         // Calling it multiple times is undefined behavior. We rely on NyxRunner
         // being created only once via StdRunner.
         let max_input_size = unsafe { nyx_init() };
-        Self { max_input_size }
+        Self {
+            max_input_size,
+            forward_logs: std::env::var("SMITE_NYX_LOG").is_ok(),
+        }
+    }
+
+    fn init_logging(&self) {
+        if self.forward_logs {
+            crate::nyx_log::init();
+        } else {
+            simple_logger::init_with_env().expect("logger not already set");
+        }
+    }
+
+    fn report_panics(&self) {
+        std::panic::set_hook(Box::new(|info| fail_with(nyx_fail, &info.to_string())));
     }
 
     fn get_fuzz_input(&self) -> Vec<u8> {
         create_startup_complete_marker();
+        // Turn logging off for the fuzz inputs, unless nyx_log sends it to the
+        // host: Nyx ignores the guest's output anyway.
+        if !self.forward_logs {
+            log::set_max_level(log::LevelFilter::Off);
+        }
 
         let mut data = vec![0u8; self.max_input_size];
         // SAFETY: We pass a valid pointer to an allocated buffer of exactly
@@ -98,12 +136,7 @@ impl Runner for NyxRunner {
     }
 
     fn fail(&self, message: &str) {
-        // SAFETY: nyx_fail expects a null-terminated C string. We use CString
-        // to ensure null-termination. The pointer is valid for the call duration.
-        let c_message = std::ffi::CString::new(message).unwrap_or_default();
-        unsafe {
-            nyx_fail(c_message.as_ptr());
-        }
+        fail_with(nyx_fail, message);
     }
 
     fn skip(&self) {
@@ -144,6 +177,22 @@ impl Runner for StdRunner {
             return Self::Nyx(NyxRunner::new());
         }
         Self::Local(LocalRunner::new())
+    }
+
+    fn init_logging(&self) {
+        match self {
+            Self::Local(r) => r.init_logging(),
+            #[cfg(feature = "nyx")]
+            Self::Nyx(r) => r.init_logging(),
+        }
+    }
+
+    fn report_panics(&self) {
+        match self {
+            Self::Local(r) => r.report_panics(),
+            #[cfg(feature = "nyx")]
+            Self::Nyx(r) => r.report_panics(),
+        }
     }
 
     fn get_fuzz_input(&self) -> Vec<u8> {
