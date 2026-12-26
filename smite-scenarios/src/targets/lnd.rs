@@ -233,9 +233,6 @@ impl LndTarget {
             return Err(TargetError::StartFailed("lnd RPC not active yet".into()));
         }
 
-        // NOTE: getinfo is currently just under LND's 2048-byte chunked
-        // encoding threshold, which http_request does not support. Revisit
-        // this once it grows past that.
         let info: GetInfoResponse = Self::rpc_json(&rpc, "getinfo")?;
 
         log::info!(
