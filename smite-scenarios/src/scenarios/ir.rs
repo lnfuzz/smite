@@ -9,7 +9,7 @@ use smite::scenarios::{Scenario, ScenarioError, ScenarioResult};
 use smite::violation::Violation;
 use smite_ir::Program;
 
-use super::{PingOutcome, SnapshotSetup, is_known_parked_error, ping_pong_checked};
+use super::{SnapshotSetup, is_known_parked_error};
 use crate::executor::{ExecuteError, Executor};
 use crate::targets::Target;
 
@@ -133,17 +133,36 @@ impl<T: Target, S: SnapshotSetup<T>> Scenario for IrScenario<T, S> {
                 start.elapsed()
             );
         } else {
-            match ping_pong_checked(self.executor.conn_mut(), start) {
-                Ok(PingOutcome::Pong) => {
-                    log::debug!("[{:?}] Target responded with pong", start.elapsed());
-                }
-                Ok(PingOutcome::ParkedConnection(msg)) => {
-                    log::info!("[{:?}] connection parked by target: {msg}", start.elapsed());
-                }
-                Err(e) => {
-                    log::debug!("[{:?}] ping_pong: {e}", start.elapsed());
-                    if e.is_timeout() {
-                        return ScenarioResult::Fail(Violation::Hung.to_string());
+            loop {
+                match self.executor.ping_pong(start) {
+                    Ok(()) => {
+                        log::debug!("[{:?}] Target responded with pong", start.elapsed());
+                        break;
+                    }
+                    Err(ExecuteError::PeerError(_)) => {
+                        log::info!("[{:?}] connection parked by target", start.elapsed());
+                        break;
+                    }
+                    Err(ExecuteError::Decode(e)) => {
+                        return ScenarioResult::Fail(format!("decode error: {e}"));
+                    }
+                    Err(ExecuteError::Violation(v)) => {
+                        let violation = v.to_string();
+                        if !T::is_violation_known(&violation) {
+                            return ScenarioResult::Fail(violation);
+                        }
+                        // Ping again, as the pong is still outstanding.
+                        log::debug!(
+                            "[{:?}] suppressed known violation: {violation}",
+                            start.elapsed(),
+                        );
+                    }
+                    Err(e) => {
+                        log::debug!("[{:?}] ping_pong: {e}", start.elapsed());
+                        if e.is_timeout() {
+                            return ScenarioResult::Fail(Violation::Hung.to_string());
+                        }
+                        break;
                     }
                 }
             }

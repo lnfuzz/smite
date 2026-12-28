@@ -100,15 +100,6 @@ pub fn handshake_with_target<T: Target>(
     Ok((conn, init))
 }
 
-/// Outcome of a [`ping_pong_checked`] synchronization.
-pub enum PingOutcome {
-    /// The target responded with a pong.
-    Pong,
-    /// The target sent an error after which it is known to leave the connection
-    /// unserviced, so no pong is coming. Carries the error message.
-    ParkedConnection(String),
-}
-
 /// Send ping and wait for pong (for synchronization).
 ///
 /// This ensures the target has done initial processing of any previously sent
@@ -121,32 +112,6 @@ pub enum PingOutcome {
 ///
 /// Returns an error if the connection is closed or times out.
 pub fn ping_pong(conn: &mut NoiseConnection, start: Option<Instant>) -> Result<(), ScenarioError> {
-    match ping_pong_inner(conn, false, start)? {
-        PingOutcome::Pong => Ok(()),
-        PingOutcome::ParkedConnection(_) => {
-            unreachable!("stopping on known errors is disabled")
-        }
-    }
-}
-
-/// Like [`ping_pong`], but stops waiting when the target sends an error after
-/// which it is known not to service the connection.
-///
-/// # Errors
-///
-/// Returns an error if the connection is closed or times out.
-pub fn ping_pong_checked(
-    conn: &mut NoiseConnection,
-    start: Instant,
-) -> Result<PingOutcome, ScenarioError> {
-    ping_pong_inner(conn, true, Some(start))
-}
-
-fn ping_pong_inner(
-    conn: &mut NoiseConnection,
-    stop_on_known_error: bool,
-    start: Option<Instant>,
-) -> Result<PingOutcome, ScenarioError> {
     conn.send_message(&Message::Ping(Ping::new(0)).encode())?;
 
     // Read messages until we get a pong
@@ -159,14 +124,9 @@ fn ping_pong_inner(
                 None => log::debug!("received {}", describe(&msg)),
             }
         }
-        match msg {
-            Message::Pong(_) => return Ok(PingOutcome::Pong),
-            Message::Error(e) if stop_on_known_error && is_known_parked_error(&e) => {
-                let msg = e.message().unwrap_or("<non-utf8>").to_string();
-                return Ok(PingOutcome::ParkedConnection(msg));
-            }
-            // Ignore other messages (warnings, errors, etc.)
-            _ => {}
+        // Ignore other messages (warnings, errors, etc.)
+        if matches!(msg, Message::Pong(_)) {
+            return Ok(());
         }
     }
 }

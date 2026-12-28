@@ -249,6 +249,11 @@ impl Fixture {
             .expect_err("program execution failure")
     }
 
+    /// Exchanges a `ping` and `pong` with the target.
+    pub fn ping_pong(&mut self) -> Result<(), ExecuteError> {
+        self.executor.ping_pong(std::time::Instant::now())
+    }
+
     /// Returns the negotiation recorded for `id`.
     pub fn negotiation(&self, id: &TemporaryChannelId) -> &PendingChannel {
         self.executor

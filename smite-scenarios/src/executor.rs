@@ -11,7 +11,7 @@ use smite::bolt::{
     AcceptChannel, AnnouncementSignatures, ChannelAnnouncement, ChannelId, ChannelReady,
     ChannelReadyTlvs, ChannelUpdate, CommitmentSigned, CommitmentSignedTlvs, Features, FromMessage,
     FundingCreated, FundingSigned, Message, MessageType, NodeAnnouncement, OpenChannel,
-    OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Pong, RevokeAndAck, ShortChannelId, Shutdown,
+    OpenChannelTlvs, PAYMENT_ONION_PACKET_SIZE, Ping, Pong, RevokeAndAck, ShortChannelId, Shutdown,
     TemporaryChannelId, UpdateAddHtlc, UpdateAddHtlcTlvs, UpdateFee,
 };
 use smite::channel_state::{ChannelState, CommitmentUpdate};
@@ -30,6 +30,7 @@ use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
 
 use super::message_log::{describe, describe_encoded};
+use super::scenarios::is_known_parked_error;
 use super::targets::TargetRpc;
 use smite_ir::operation::{AcceptChannelField, InvoiceField};
 use smite_ir::{Operation, Program, Variable, VariableType};
@@ -64,6 +65,10 @@ pub const RECV_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// FIXME: CLN polls every 30s, so this timeout is not enough for CLN. Look into
 /// reconfiguring or patching CLN to poll more frequently.
 pub const RECV_CHANNEL_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The timeout used when receiving the target's `pong`. Exceeding it means the
+/// target hung.
+const RECV_PONG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The timeout used when receiving the target's commitment updates,
 /// `commitment_signed` and `revoke_and_ack`.
@@ -255,6 +260,20 @@ pub enum ExecuteError {
     Violation(#[from] Violation),
 }
 
+impl ExecuteError {
+    /// Returns true if this error is a timeout (potential hang).
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            Self::Connection(ConnectionError::Io(e)) => {
+                matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Executes IR programs against a target over an established connection.
 pub struct Executor<C, B, R> {
     /// Connection used to send and receive Lightning messages.
@@ -322,11 +341,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
             unmined_txids: HashSet::new(),
             mined_txids: HashSet::new(),
         }
-    }
-
-    /// Returns a mutable reference to the underlying connection.
-    pub fn conn_mut(&mut self) -> &mut C {
-        &mut self.conn
     }
 
     /// Executes an IR program against the target.
@@ -572,17 +586,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     );
                     log::debug!("[{:?}] RecvAcceptChannel: waiting", start.elapsed());
                     let ac: AcceptChannel = self.recv_bolt(RECV_IDLE_TIMEOUT, start)?;
-                    AcceptChannelOracle.evaluate(&AcceptChannelContext {
-                        accept_channel: &ac,
-                        negotiation: self.negotiations.get(&ac.temporary_channel_id),
-                        negotiated_features: &self.context.negotiated_features,
-                        revealed_pubkeys: &self.revealed_pubkeys,
-                    })?;
-                    record_recv_accept_channel(
-                        &mut self.negotiations,
-                        &mut self.revealed_pubkeys,
-                        &ac,
-                    );
                     Some(Variable::AcceptChannel(ac))
                 }
 
@@ -594,11 +597,6 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     );
                     log::debug!("[{:?}] RecvFundingSigned: waiting", start.elapsed());
                     let fs: FundingSigned = self.recv_bolt(RECV_IDLE_TIMEOUT, start)?;
-                    FundingSignedOracle.evaluate(&FundingSignedContext {
-                        funding_signed: &fs,
-                        channel: self.channel_states.get(&fs.channel_id),
-                    })?;
-                    record_recv_funding_signed(&mut self.channel_states, &fs);
                     Some(Variable::ChannelId(fs.channel_id))
                 }
 
@@ -697,6 +695,29 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
         Ok(())
     }
 
+    /// Sends a `ping` and receives until the target's `pong`, handling every
+    /// message in between with [`Self::handle_message`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecuteError::PeerError`] if the target sends an error after
+    /// which it is known not to service the connection, or any other error from
+    /// sending, receiving, or handling a message.
+    pub fn ping_pong(&mut self, start: std::time::Instant) -> Result<(), ExecuteError> {
+        self.send(&Message::Ping(Ping::new(0)).encode(), start)?;
+
+        loop {
+            match recv_non_ping(&mut self.conn, RECV_PONG_TIMEOUT, start) {
+                Ok(Message::Pong(_)) => return Ok(()),
+                Ok(msg) => {
+                    self.handle_message(&msg)?;
+                }
+                Err(ExecuteError::PeerError(e)) if !is_known_parked_error(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Logs an encoded message as `sending`, then sends it to the target.
     ///
     /// # Errors
@@ -710,14 +731,14 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
 
     /// Receives and decodes the next message, requiring it to be an `M`.
     ///
-    /// Implicitly handled messages are recorded by [`Self::handle_implicit`].
-    /// Those that are not an `M` are skipped, while receiving continues.
+    /// Every message is handled by [`Self::handle_message`]. Implicit ones that
+    /// are not an `M` are skipped, while receiving continues.
     ///
     /// # Errors
     ///
     /// Returns [`ExecuteError::UnexpectedMessage`] if the received message is
-    /// neither an `M` nor implicitly handled, or any error from
-    /// [`recv_non_ping`] or [`Self::handle_implicit`].
+    /// neither an `M` nor implicit, or any error from [`recv_non_ping`] or
+    /// [`Self::handle_message`].
     fn recv_bolt<M: FromMessage>(
         &mut self,
         timeout: Duration,
@@ -725,7 +746,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ) -> Result<M, ExecuteError> {
         loop {
             let msg = recv_non_ping(&mut self.conn, timeout, start)?;
-            let was_implicitly_handled = self.handle_implicit(&msg)?;
+            let was_implicitly_handled = self.handle_message(&msg)?;
             let got = msg.msg_type();
             if let Some(m) = M::from_message(msg) {
                 return Ok(m);
@@ -746,7 +767,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     ///
     /// The counterparty reveals its point for commitment 1 in `channel_ready`,
     /// and every later one in the `revoke_and_ack` revoking the commitment two
-    /// before it. Both are recorded by [`Self::handle_implicit`].
+    /// before it. Both are recorded by [`Self::handle_message`].
     ///
     /// Returns immediately if `channel_id` is not tracked or the point is
     /// already known or not required for signing.
@@ -780,12 +801,12 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
         Ok(())
     }
 
-    /// Handles `msg` if it is one the executor processes implicitly: evaluates
-    /// its oracle, then records it into the executor's tracking state. See each
-    /// message's `record_*` function for the state it records. Returns `true`
-    /// if `msg` was handled, `false` otherwise.
+    /// Handles `msg` if the executor tracks its type: evaluates its oracle, then
+    /// records it into the executor's tracking state. See each message's
+    /// `record_*` function for the state it records. Returns `true` if `msg` is
+    /// implicit, meaning it may arrive while waiting for another message.
     ///
-    /// This currently includes:
+    /// The implicit messages are:
     /// - `channel_ready`
     /// - `revoke_and_ack`
     /// - `shutdown`
@@ -793,8 +814,26 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     /// # Errors
     ///
     /// Returns [`ExecuteError::Violation`] if the message's oracle reports one.
-    fn handle_implicit(&mut self, msg: &Message) -> Result<bool, ExecuteError> {
+    fn handle_message(&mut self, msg: &Message) -> Result<bool, ExecuteError> {
         match msg {
+            Message::AcceptChannel(ac) => {
+                AcceptChannelOracle.evaluate(&AcceptChannelContext {
+                    accept_channel: ac,
+                    negotiation: self.negotiations.get(&ac.temporary_channel_id),
+                    negotiated_features: &self.context.negotiated_features,
+                    revealed_pubkeys: &self.revealed_pubkeys,
+                })?;
+                record_recv_accept_channel(&mut self.negotiations, &mut self.revealed_pubkeys, ac);
+                Ok(false)
+            }
+            Message::FundingSigned(fs) => {
+                FundingSignedOracle.evaluate(&FundingSignedContext {
+                    funding_signed: fs,
+                    channel: self.channel_states.get(&fs.channel_id),
+                })?;
+                record_recv_funding_signed(&mut self.channel_states, fs);
+                Ok(false)
+            }
             Message::ChannelReady(cr) => {
                 let channel = self.channel_states.get(&cr.channel_id);
                 // TODO: Both lookups below call `getrawtransaction`. Returning
