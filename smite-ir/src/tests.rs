@@ -1128,7 +1128,7 @@ fn any_generator_choose_respects_weights() {
     let mut counts = vec![0u32; AnyGenerator::ALL.len()];
     let rounds = 20_000;
     for _ in 0..rounds {
-        let picked = AnyGenerator::choose(&mut rng);
+        let picked = AnyGenerator::choose(AnyGenerator::ALL, &mut rng);
         let idx = AnyGenerator::ALL
             .iter()
             .position(|g| std::mem::discriminant(g) == std::mem::discriminant(&picked))
@@ -1149,6 +1149,19 @@ fn any_generator_choose_respects_weights() {
             (0.85..=1.15).contains(&ratio),
             "generator picked {count} times, expected ~{expected:.0} (ratio {ratio:.2})"
         );
+    }
+}
+
+#[test]
+fn any_generator_choose_picks_only_from_given_generators() {
+    let mut rng = SmallRng::seed_from_u64(7);
+    let generators = [
+        AnyGenerator::OpenChannel(OpenChannelGenerator),
+        AnyGenerator::FundingFlow(FundingFlowGenerator),
+    ];
+    for _ in 0..100 {
+        let picked = AnyGenerator::choose(&generators, &mut rng);
+        assert!(["OpenChannel", "FundingFlow"].contains(&picked.name()));
     }
 }
 
@@ -3356,7 +3369,8 @@ fn mutate_and_check_report(pick: usize, program: &mut Program, rng: &mut SmallRn
         ),
         _ => (
             "gen-insert",
-            GeneratorInsertionMutator::new(AnyGenerator::choose(rng)).mutate(program, rng),
+            GeneratorInsertionMutator::new(AnyGenerator::choose(AnyGenerator::ALL, rng))
+                .mutate(program, rng),
         ),
     };
     assert_eq!(
@@ -3371,7 +3385,7 @@ fn mutators_return_true_iff_program_changed() {
     let mut rng = SmallRng::seed_from_u64(0);
     for _ in 0..200 {
         let mut builder = ProgramBuilder::new();
-        AnyGenerator::choose(&mut rng).generate(&mut builder, &mut rng);
+        AnyGenerator::choose(AnyGenerator::ALL, &mut rng).generate(&mut builder, &mut rng);
         let mut program = builder.build();
         // Keep mutating so later steps see the duplicates a real corpus grows.
         for _ in 0..32 {

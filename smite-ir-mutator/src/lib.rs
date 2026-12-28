@@ -16,6 +16,8 @@
 //! - `AFL_FRAMESHIFT_DISABLE=1` -- disable AFL++'s `FrameShift` analysis that
 //!   bypasses our custom mutators. This was an AFL++ bug fixed upstream in
 //!   commit eddb2701b022351fb34b696ccf923bb856e9d953.
+//! - `SMITE_IR_GENERATORS=OpenChannel,FundingFlow` -- optional, enables only
+//!   the generators with these [`AnyGenerator::name`]s.
 //!
 //! # Logging
 //!
@@ -53,6 +55,7 @@ use smite_ir::{Generator, Mutator, Program, ProgramBuilder};
 /// destroyed by [`afl_custom_deinit`].
 struct MutatorState {
     rng: SmallRng,
+    generators: Vec<AnyGenerator>,
     /// Reusable buffer for serialized mutated programs. The pointer to its
     /// contents is what we hand back to AFL++ when it requests an input.
     out_buf: Vec<u8>,
@@ -70,6 +73,7 @@ impl MutatorState {
     fn new(seed: u32) -> Self {
         Self {
             rng: SmallRng::seed_from_u64(u64::from(seed)),
+            generators: AnyGenerator::ALL.to_vec(),
             out_buf: Vec::new(),
             trim: None,
             description: Vec::new(),
@@ -81,7 +85,7 @@ impl MutatorState {
     /// registered generators, picked by weight.
     fn generate_fresh(&mut self) -> Program {
         let mut builder = ProgramBuilder::new();
-        AnyGenerator::choose(&mut self.rng).generate(&mut builder, &mut self.rng);
+        AnyGenerator::choose(&self.generators, &mut self.rng).generate(&mut builder, &mut self.rng);
         self.last_sequence.clear();
         self.last_sequence.push("fresh");
         builder.build()
@@ -135,7 +139,10 @@ impl MutatorState {
                 "instr-reorder",
             ),
             4 => {
-                let mutator = GeneratorInsertionMutator::new(AnyGenerator::choose(&mut self.rng));
+                let mutator = GeneratorInsertionMutator::new(AnyGenerator::choose(
+                    &self.generators,
+                    &mut self.rng,
+                ));
                 (mutator.mutate(program, &mut self.rng), "gen-insert")
             }
             _ => unreachable!("random_range() bound out of sync with match arms"),
@@ -208,7 +215,8 @@ fn warn_on_unset_afl_env() {
 ///
 /// # Panics
 ///
-/// Panics if `RUST_LOG` is set and `simple_logger` fails to initialize.
+/// Panics if `RUST_LOG` is set and `simple_logger` fails to initialize, or if
+/// `SMITE_IR_GENERATORS` names an unknown generator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afl_custom_init(_afl: *const c_void, seed: c_uint) -> *mut c_void {
     #[cfg(not(test))]
@@ -216,7 +224,21 @@ pub unsafe extern "C" fn afl_custom_init(_afl: *const c_void, seed: c_uint) -> *
     if std::env::var_os("RUST_LOG").is_some() {
         simple_logger::init_with_env().expect("logger initializes");
     }
-    Box::into_raw(Box::new(MutatorState::new(seed))).cast::<c_void>()
+    let mut state = MutatorState::new(seed);
+    if let Some(names) = std::env::var_os("SMITE_IR_GENERATORS") {
+        state.generators = names
+            .to_str()
+            .expect("SMITE_IR_GENERATORS is valid UTF-8")
+            .split(',')
+            .map(|name| {
+                *AnyGenerator::ALL
+                    .iter()
+                    .find(|g| g.name() == name)
+                    .unwrap_or_else(|| panic!("unknown generator {name:?} in SMITE_IR_GENERATORS"))
+            })
+            .collect();
+    }
+    Box::into_raw(Box::new(state)).cast::<c_void>()
 }
 
 /// Frees the [`MutatorState`] previously returned by [`afl_custom_init`].
