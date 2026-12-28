@@ -109,11 +109,13 @@ pub fn append_funding_flow(
     // Channel ready parameters.
     let second_per_commitment_point = builder.generate_fresh(VariableType::Point, rng);
     let short_channel_id = builder.generate_fresh(VariableType::ShortChannelId, rng);
-    let include_alias = rng.random();
 
-    // Build and send channel_ready.
+    // Build and send channel_ready. BOLT 2 requires the alias if
+    // `option_scid_alias` was negotiated and allows it otherwise.
     builder.append(
-        Operation::SendChannelReady { include_alias },
+        Operation::SendChannelReady {
+            include_alias: true,
+        },
         &[channel_id, second_per_commitment_point, short_channel_id],
     );
 
