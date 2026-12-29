@@ -13,6 +13,7 @@ mod funding_created;
 mod funding_flow;
 mod node_announcement;
 mod open_channel;
+mod shutdown;
 
 pub use announcement_signatures::AnnouncementSignaturesGenerator;
 pub use channel_announcement::ChannelAnnouncementGenerator;
@@ -22,6 +23,7 @@ pub use funding_created::FundingCreatedGenerator;
 pub use funding_flow::FundingFlowGenerator;
 pub use node_announcement::NodeAnnouncementGenerator;
 pub use open_channel::OpenChannelGenerator;
+pub use shutdown::ShutdownGenerator;
 
 use rand::Rng;
 use rand::seq::IndexedRandom;
@@ -46,6 +48,7 @@ pub enum AnyGenerator {
     FundingCreated(FundingCreatedGenerator),
     ChannelReady(ChannelReadyGenerator),
     FundingFlow(FundingFlowGenerator),
+    Shutdown(ShutdownGenerator),
 }
 
 impl AnyGenerator {
@@ -59,6 +62,7 @@ impl AnyGenerator {
         Self::FundingCreated(FundingCreatedGenerator),
         Self::ChannelReady(ChannelReadyGenerator),
         Self::FundingFlow(FundingFlowGenerator),
+        Self::Shutdown(ShutdownGenerator),
     ];
 
     /// Relative pick weight for [`Self::choose`]; 0 disables.
@@ -72,7 +76,8 @@ impl AnyGenerator {
             | Self::OpenChannel(_)
             | Self::FundingCreated(_)
             | Self::ChannelReady(_)
-            | Self::FundingFlow(_) => 10,
+            | Self::FundingFlow(_)
+            | Self::Shutdown(_) => 10,
         }
     }
 
@@ -100,6 +105,7 @@ impl Generator for AnyGenerator {
             Self::FundingCreated(generator) => generator.generate(builder, rng),
             Self::ChannelReady(generator) => generator.generate(builder, rng),
             Self::FundingFlow(generator) => generator.generate(builder, rng),
+            Self::Shutdown(generator) => generator.generate(builder, rng),
         }
     }
 }
