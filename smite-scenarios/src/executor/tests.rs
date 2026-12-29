@@ -3073,6 +3073,87 @@ fn execute_recv_implicit_revoke_and_ack_unknown_channel() {
     assert!(reason.contains("unknown channel_id: no channel is tracked for it"));
 }
 
+#[test]
+fn execute_recv_unexpected_funding_signed_is_recorded() {
+    let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
+    send_funding_created(&mut b);
+    negotiate_channel(&mut b, &announced_open_channel());
+
+    let mut fx = recv_funding_signed_fixture();
+    let err = fx.run_err(&b.build());
+
+    assert!(matches!(
+        err,
+        ExecuteError::UnexpectedMessage {
+            expected: MessageType::ACCEPT_CHANNEL,
+            got: MessageType::FUNDING_SIGNED,
+        }
+    ));
+    assert!(
+        fx.channel_state(&funding_channel_id())
+            .funding_signed_received
+    );
+}
+
+// -- ping_pong tests --
+
+#[test]
+fn ping_pong_records_pending_messages() {
+    // The program ends without receiving the target's `funding_signed` and
+    // `channel_ready`.
+    let mut b = ProgramBuilder::new();
+    negotiate_channel(&mut b, &funded_open_channel());
+    send_funding_created(&mut b);
+    b.append(Operation::MineBlocks(6), &[]);
+
+    let (fx, target_pcp) = recv_channel_ready_fixture();
+    let mut fx = fx.queue(&Message::Pong(Pong { ignored: vec![] }));
+    fx.run(&b.build());
+    fx.ping_pong().expect("pong received");
+
+    fx.sent::<Ping>(fx.sent_len() - 1);
+    let state = fx.channel_state(&funding_channel_id());
+    assert!(state.funding_signed_received);
+    assert_eq!(state.counterparty_channel_ready_point(), Some(target_pcp));
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn ping_pong_rejects_invalid_pending_message() {
+    let err = Fixture::new()
+        .queue(&channel_ready_reply(sample_pubkey(1)))
+        .queue(&Message::Pong(Pong { ignored: vec![] }))
+        .ping_pong()
+        .expect_err("violation");
+    assert!(matches!(
+        err,
+        ExecuteError::Violation(Violation::InvalidChannelReady(id, _)) if id == funding_channel_id()
+    ));
+}
+
+#[test]
+fn ping_pong_skips_peer_error() {
+    let mut fx = Fixture::new()
+        .queue(&Message::Error(smite::bolt::Error::all_channels(
+            "bad funding_signed signature",
+        )))
+        .queue(&Message::Pong(Pong { ignored: vec![] }));
+    fx.ping_pong().expect("pong received");
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn ping_pong_stops_on_known_parked_error() {
+    let peer_error = smite::bolt::Error::all_channels("Wrong channel id in channel_ready");
+
+    let err = Fixture::new()
+        .queue(&Message::Error(peer_error.clone()))
+        .ping_pong()
+        .expect_err("connection parked");
+    assert!(matches!(err, ExecuteError::PeerError(e) if e == peer_error));
+}
+
 // -- extract_accept_channel_field tests --
 
 // TODO: Once we can actually construct and send accept_channel messages, it
