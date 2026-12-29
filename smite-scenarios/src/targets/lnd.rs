@@ -176,6 +176,8 @@ impl LndTarget {
             // LND only advertises `option_scid_alias` when asked to. Without
             // it LND ignores the aliases we send in `channel_ready`.
             .arg("--protocol.option-scid-alias")
+            // LND only allows one pending channel per peer by default.
+            .arg("--maxpendingchannels=10")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
