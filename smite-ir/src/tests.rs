@@ -1555,8 +1555,13 @@ fn generated_channel_ready_program_structure() {
 
     // Must end with SendChannelReady, RecvChannelReady.
     assert!(
-        matches!(ops[ops.len() - 2], Operation::SendChannelReady { .. }),
-        "second-to-last instruction should be SendChannelReady",
+        matches!(
+            ops[ops.len() - 2],
+            Operation::SendChannelReady {
+                include_alias: true
+            }
+        ),
+        "second-to-last instruction should be SendChannelReady with an alias",
     );
     assert!(
         matches!(ops[ops.len() - 1], Operation::RecvChannelReady),
@@ -1605,8 +1610,13 @@ fn generated_funding_flow_program_structure() {
 
     // Must end with SendChannelReady, RecvChannelReady.
     assert!(
-        matches!(ops[ops.len() - 2], Operation::SendChannelReady { .. }),
-        "second-to-last instruction should be SendChannelReady",
+        matches!(
+            ops[ops.len() - 2],
+            Operation::SendChannelReady {
+                include_alias: true
+            }
+        ),
+        "second-to-last instruction should be SendChannelReady with an alias",
     );
     assert!(
         matches!(ops[ops.len() - 1], Operation::RecvChannelReady),
