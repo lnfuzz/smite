@@ -23,6 +23,7 @@ use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, TEARDOWN_RPC_TIM
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
+use crate::profile::Profile;
 
 /// Configuration for the CLN target.
 pub struct ClnConfig {
@@ -175,6 +176,7 @@ impl ClnTarget {
             .arg(format!("--addr=0.0.0.0:{}", config.cln_p2p_port))
             .arg("--log-level=info")
             .arg(format!("--log-file={}/cln.log", cln_dir.display()))
+            .args(Profile::load()?.target_config)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 

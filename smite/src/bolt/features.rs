@@ -43,6 +43,30 @@ impl Features {
     /// Note: Currently, this feature is LND-specific and is not defined in BOLT 9.
     pub const OPTION_SCRIPT_ENFORCED_LEASE: FeatureBit = 2022;
 
+    /// Returns the feature bit for a feature's name, or `None` if unknown.
+    #[must_use]
+    pub fn bit_from_name(name: &str) -> Option<FeatureBit> {
+        Some(match name {
+            "option_upfront_shutdown_script" => Self::OPTION_UPFRONT_SHUTDOWN_SCRIPT,
+            "gossip_queries" => Self::GOSSIP_QUERIES,
+            "gossip_queries_ex" => Self::GOSSIP_QUERIES_EX,
+            "option_static_remotekey" => Self::OPTION_STATIC_REMOTEKEY,
+            "option_support_large_channel" => Self::OPTION_SUPPORT_LARGE_CHANNEL,
+            "option_anchors" => Self::OPTION_ANCHORS,
+            "option_shutdown_anysegwit" => Self::OPTION_SHUTDOWN_ANYSEGWIT,
+            "option_dual_fund" => Self::OPTION_DUAL_FUND,
+            "zero_fee_commitments" => Self::ZERO_FEE_COMMITMENTS,
+            "option_provide_storage" => Self::OPTION_PROVIDE_STORAGE,
+            "option_scid_alias" => Self::OPTION_SCID_ALIAS,
+            "option_zeroconf" => Self::OPTION_ZEROCONF,
+            "option_simple_close" => Self::OPTION_SIMPLE_CLOSE,
+            "option_simple_taproot" => Self::OPTION_SIMPLE_TAPROOT,
+            "option_simple_taproot_staging" => Self::OPTION_SIMPLE_TAPROOT_STAGING,
+            "option_script_enforced_lease" => Self::OPTION_SCRIPT_ENFORCED_LEASE,
+            _ => return None,
+        })
+    }
+
     /// Creates an empty set of features.
     #[must_use]
     pub fn new() -> Self {
