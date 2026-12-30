@@ -61,6 +61,21 @@ impl AnyGenerator {
         Self::FundingFlow(FundingFlowGenerator),
     ];
 
+    /// Name of this generator in `SMITE_GENERATOR_NAMES`.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::AnnouncementSignatures(_) => "AnnouncementSignatures",
+            Self::ChannelAnnouncement(_) => "ChannelAnnouncement",
+            Self::ChannelUpdate(_) => "ChannelUpdate",
+            Self::NodeAnnouncement(_) => "NodeAnnouncement",
+            Self::OpenChannel(_) => "OpenChannel",
+            Self::FundingCreated(_) => "FundingCreated",
+            Self::ChannelReady(_) => "ChannelReady",
+            Self::FundingFlow(_) => "FundingFlow",
+        }
+    }
+
     /// Relative pick weight for [`Self::choose`]; 0 disables.
     #[must_use]
     pub fn weight(&self) -> u32 {
@@ -76,14 +91,14 @@ impl AnyGenerator {
         }
     }
 
-    /// Picks a generator from `ALL` with probability proportional to its
+    /// Picks one of `generators` with probability proportional to its
     /// [`Self::weight`].
     ///
     /// # Panics
     ///
     /// Panics if every generator has a weight of zero.
-    pub fn choose(rng: &mut impl Rng) -> Self {
-        *Self::ALL
+    pub fn choose(generators: &[Self], rng: &mut impl Rng) -> Self {
+        *generators
             .choose_weighted(rng, Self::weight)
             .expect("at least one generator must have non-zero weight")
     }
