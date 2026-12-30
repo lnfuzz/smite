@@ -84,28 +84,6 @@ pub trait Scenario: Sized {
     fn run(&mut self, input: &[u8]) -> ScenarioResult;
 }
 
-/// Installs the global `log` logger.
-///
-/// Defaults to `simple_logger`. When the `nyx` feature is enabled and both
-/// `SMITE_NYX` and `SMITE_NYX_LOG` are set, `nyx_log` is installed instead.
-fn init_logging() {
-    #[cfg(feature = "nyx")]
-    if std::env::var("SMITE_NYX").is_ok() && std::env::var("SMITE_NYX_LOG").is_ok() {
-        crate::nyx_log::init();
-        return;
-    }
-    simple_logger::init_with_env().expect("logger not already set");
-}
-
-/// Turns logging off for the fuzz inputs in Nyx mode, unless `nyx_log` sends
-/// it to the host.
-#[cfg(feature = "nyx")]
-fn disable_unread_logging() {
-    if std::env::var("SMITE_NYX").is_ok() && std::env::var("SMITE_NYX_LOG").is_err() {
-        log::set_max_level(log::LevelFilter::Off);
-    }
-}
-
 /// Run a scenario with the standard runner.
 ///
 /// This is the main entry point for smite scenario binaries. It initializes
@@ -119,27 +97,11 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
 
     use crate::runners::{Runner, StdRunner};
 
-    init_logging();
-
-    // Install a panic hook so that panics in the scenario itself (e.g., failed
-    // expect() calls) are reported as crashes rather than silent timeouts.
-    #[cfg(feature = "nyx")]
-    if std::env::var("SMITE_NYX").is_ok() {
-        std::panic::set_hook(Box::new(|info| {
-            let message = info.to_string();
-            let c_message = std::ffi::CString::new(message).unwrap_or_default();
-            // SAFETY: nyx_fail expects a null-terminated C string. We use
-            // CString to ensure null-termination. The pointer is valid for the
-            // duration of the call.
-            unsafe {
-                smite_nyx_sys::nyx_fail(c_message.as_ptr());
-            }
-        }));
-    }
-
     // Initialize the runner before the scenario. This is important when
     // using Nyx to ensure nyx_init is called before spawning targets.
     let runner = StdRunner::new();
+    runner.init_logging();
+    runner.report_panics();
 
     let args: Vec<String> = std::env::args().collect();
     let mut scenario = match S::new(&args) {
@@ -151,10 +113,6 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
     };
 
     log::info!("Scenario initialized! Executing input...");
-
-    // Disable further logging in Nyx mode, since Nyx ignores the log anyway.
-    #[cfg(feature = "nyx")]
-    disable_unread_logging();
 
     // In Nyx mode the snapshot is taken here and a new fuzz input is provided each reset.
     let input = runner.get_fuzz_input();
