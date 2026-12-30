@@ -167,7 +167,8 @@ pub fn unix_rpc(
 ///
 /// # Panics
 ///
-/// - If the response lacks a valid `Content-Length` or its body is not valid JSON.
+/// - If the response is neither chunked nor has a valid `Content-Length`, or its
+///   body is not valid JSON.
 /// - If the response status code is missing or not 2xx.
 pub fn http_request(
     method: &str,
@@ -198,6 +199,7 @@ pub fn http_request(
         let mut lines = conn.by_ref().lines();
         let status = lines.next().ok_or(ErrorKind::UnexpectedEof)??;
         let mut content_length = None;
+        let mut chunked = false;
         loop {
             let line = lines.next().ok_or(ErrorKind::UnexpectedEof)??;
             if line.is_empty() {
@@ -209,10 +211,15 @@ pub fn http_request(
                     Some(value.trim().parse().map_err(|_| {
                         io::Error::other(format!("invalid Content-Length:{value}"))
                     })?);
+            } else if line == "Transfer-Encoding: chunked" {
+                chunked = true;
             }
         }
 
         // Read the response.
+        if chunked {
+            return Ok((status, read_chunked(&mut conn)?));
+        }
         let len = content_length.ok_or_else(|| io::Error::other("no Content-Length"))?;
         let mut response = vec![0; len];
         conn.read_exact(&mut response)?;
@@ -232,6 +239,26 @@ pub fn http_request(
     );
 
     Ok(serde_json::from_slice(&response).expect("valid JSON response"))
+}
+
+/// Reads a chunked HTTP body up to its last chunk.
+fn read_chunked(conn: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = conn
+            .by_ref()
+            .lines()
+            .next()
+            .ok_or(ErrorKind::UnexpectedEof)??;
+        let size = u64::from_str_radix(&line, 16)
+            .map_err(|_| io::Error::other(format!("invalid chunk size: {line}")))?;
+        if size == 0 {
+            return Ok(body);
+        }
+        conn.by_ref().take(size).read_to_end(&mut body)?;
+        // Skip the line break that ends the chunk.
+        conn.read_exact(&mut [0; 2])?;
+    }
 }
 
 #[cfg(test)]
@@ -754,16 +781,82 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "malformed /getblockcount request or response: no Content-Length")]
-    fn http_request_target_answers_without_content_length_panics() {
-        // Chunked encoding (no Content-Length) is valid HTTP but unsupported.
-        // LND's Go net/http sends it for a body over 2048 bytes.
+    fn http_request_target_answers_chunked() {
+        // LND's Go net/http sends this for a body over 2048 bytes.
         let (port, _handle) = serve_http(|stream| {
             stream
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n101\r\n0\r\n\r\n",
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\nA\r\n1234567890\r\n1\r\n]\r\n0\r\n\r\n",
                 )
                 .unwrap();
+        });
+
+        let result = http_request(
+            "GET",
+            port,
+            "/getblockcount",
+            &[("Grpc-Metadata-macaroon", "0201")],
+            "",
+            FUZZ_RPC_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(result, json!([1_234_567_890]));
+    }
+
+    #[test]
+    fn http_request_target_dies_during_chunked_answer() {
+        // The target crashes inside a chunk, or before the next one.
+        for body in ["3\r\n10", "3\r\n101\r\n"] {
+            let (port, _handle) = serve_http(move |stream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
+                )
+                .unwrap();
+                stream.shutdown(Shutdown::Both).unwrap();
+            });
+
+            let err = http_request(
+                "GET",
+                port,
+                "/getblockcount",
+                &[("Grpc-Metadata-macaroon", "0201")],
+                "",
+                FUZZ_RPC_TIMEOUT,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "malformed /getblockcount request or response: invalid chunk size: xyz"
+    )]
+    fn http_request_target_answers_invalid_chunk_size_panics() {
+        // A target bug: the chunk size is not a hex number.
+        let (port, _handle) = serve_http(|stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n101")
+                .unwrap();
+        });
+
+        let _ = http_request(
+            "GET",
+            port,
+            "/getblockcount",
+            &[("Grpc-Metadata-macaroon", "0201")],
+            "",
+            FUZZ_RPC_TIMEOUT,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed /getblockcount request or response: no Content-Length")]
+    fn http_request_target_answers_without_content_length_panics() {
+        // A target bug: the response does not say how long its body is.
+        let (port, _handle) = serve_http(|stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n101").unwrap();
         });
 
         let _ = http_request(
