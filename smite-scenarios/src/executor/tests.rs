@@ -2100,6 +2100,40 @@ fn execute_send_shutdown_empty_scriptpubkey() {
 }
 
 #[test]
+fn execute_recv_skips_valid_announcement_signatures() {
+    let channel_id = funding_channel_id();
+    let script = ShutdownScriptVariant::P2wpkh([0xab; 20]);
+    let (fx, _) = recv_channel_ready_fixture();
+    let mut fx = fx
+        .queue(&announcement_signatures_reply(FUNDING_SCID))
+        .queue(&Message::Shutdown(Shutdown::for_channel(
+            channel_id,
+            script.encode(),
+        )));
+
+    fx.run(&recv_shutdown_program(channel_id, script));
+
+    assert_eq!(fx.queued_len(), 0);
+}
+
+#[test]
+fn execute_recv_rejects_announcement_signatures_with_wrong_scid() {
+    let channel_id = funding_channel_id();
+    let (fx, _) = recv_channel_ready_fixture();
+    let err = fx
+        .queue(&announcement_signatures_reply(SECOND_FUNDING_SCID))
+        .run_err(&recv_shutdown_program(
+            channel_id,
+            ShutdownScriptVariant::P2wpkh([0xab; 20]),
+        ));
+
+    assert!(matches!(
+        err,
+        ExecuteError::Violation(Violation::InvalidAnnouncementSignatures(..))
+    ));
+}
+
+#[test]
 fn execute_recv_shutdown() {
     let (fx, _) = recv_channel_ready_fixture();
     let channel_id = funding_channel_id();

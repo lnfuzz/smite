@@ -3,12 +3,14 @@
 //! Oracles evaluate conditions beyond simple crashes.
 
 mod accept_channel;
+mod announcement_signatures;
 mod channel_ready;
 mod funding_signed;
 mod shutdown;
 
 use super::violation::Violation;
 pub use accept_channel::{AcceptChannelContext, AcceptChannelOracle};
+pub use announcement_signatures::{AnnouncementSignaturesContext, AnnouncementSignaturesOracle};
 pub use channel_ready::{ChannelReadyContext, ChannelReadyOracle};
 pub use funding_signed::{FundingSignedContext, FundingSignedOracle};
 pub use shutdown::{ShutdownContext, ShutdownOracle};

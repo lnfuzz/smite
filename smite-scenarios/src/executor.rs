@@ -23,8 +23,9 @@ use smite::invoice::Invoice;
 use smite::noise::{ConnectionError, NoiseConnection};
 use smite::onion::{HopPayload, OnionBuilder};
 use smite::oracles::{
-    AcceptChannelContext, AcceptChannelOracle, ChannelReadyContext, ChannelReadyOracle,
-    FundingSignedContext, FundingSignedOracle, Oracle, ShutdownContext, ShutdownOracle,
+    AcceptChannelContext, AcceptChannelOracle, AnnouncementSignaturesContext,
+    AnnouncementSignaturesOracle, ChannelReadyContext, ChannelReadyOracle, FundingSignedContext,
+    FundingSignedOracle, Oracle, ShutdownContext, ShutdownOracle,
 };
 use smite::pending_channel::{KeyOrigin, PendingChannel};
 use smite::violation::Violation;
@@ -789,6 +790,7 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
     /// - `channel_ready`
     /// - `revoke_and_ack`
     /// - `shutdown`
+    /// - `announcement_signatures`, which is only checked, not recorded
     ///
     /// # Errors
     ///
@@ -797,16 +799,8 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
         match msg {
             Message::ChannelReady(cr) => {
                 let channel = self.channel_states.get(&cr.channel_id);
-                // TODO: Both lookups below call `getrawtransaction`. Returning
-                // confirmations alongside the block position would save one RPC.
-                let funding_outpoint = channel
-                    .filter(|c| c.is_funding_outpoint_valid)
-                    .map(|c| c.config.funding_outpoint);
-                let funding_confirmations = funding_outpoint.map_or(0, |o| {
-                    self.bitcoin_cli.get_transaction_confirmations(o.txid)
-                });
-                let funding_scid = funding_outpoint
-                    .and_then(|o| lookup_short_channel_id(&mut self.bitcoin_cli, o));
+                let (funding_confirmations, funding_scid) =
+                    lookup_funding(&mut self.bitcoin_cli, channel);
                 ChannelReadyOracle.evaluate(&ChannelReadyContext {
                     channel_ready: cr,
                     channel,
@@ -843,6 +837,24 @@ impl<C: Connection, B: BitcoinRpc, R: TargetRpc> Executor<C, B, R> {
                     negotiated_features: &self.context.negotiated_features,
                 })?;
                 record_recv_shutdown(&mut self.channel_states, sd);
+                Ok(true)
+            }
+            Message::AnnouncementSignatures(sigs) => {
+                let channel = self.channel_states.get(&sigs.channel_id);
+                let (funding_confirmations, funding_scid) =
+                    lookup_funding(&mut self.bitcoin_cli, channel);
+                AnnouncementSignaturesOracle.evaluate(&AnnouncementSignaturesContext {
+                    announcement_signatures: sigs,
+                    channel,
+                    target_pubkey: self.context.target_pubkey,
+                    local_pubkey: PublicKey::from_secret_key(
+                        &Secp256k1::signing_only(),
+                        &self.context.local_node_secret,
+                    ),
+                    chain_hash: self.context.chain_hash,
+                    funding_scid,
+                    funding_confirmations,
+                })?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1344,6 +1356,25 @@ fn lookup_short_channel_id(
     Some(ShortChannelId::new(pos.block_height, pos.tx_index, vout))
 }
 
+/// Returns the confirmations and real short channel ID of `channel`'s funding
+/// output, or `(0, None)` if it is invalid or unconfirmed.
+fn lookup_funding(
+    bitcoin_cli: &mut impl BitcoinRpc,
+    channel: Option<&ChannelState>,
+) -> (u32, Option<ShortChannelId>) {
+    let Some(channel) = channel.filter(|c| c.is_funding_outpoint_valid) else {
+        return (0, None);
+    };
+    // TODO: Both lookups below call `getrawtransaction`. Returning
+    // confirmations alongside the block position would save one RPC.
+    let outpoint = channel.config.funding_outpoint;
+    let confirmations = bitcoin_cli.get_transaction_confirmations(outpoint.txid);
+    (
+        confirmations,
+        lookup_short_channel_id(bitcoin_cli, outpoint),
+    )
+}
+
 /// Builds a signed `ChannelAnnouncement` from 7 input variables.
 fn build_channel_announcement(
     variables: &[Option<Variable>],
@@ -1552,7 +1583,6 @@ fn recv_non_ping(
             | Message::ChannelAnnouncement(_)
             | Message::NodeAnnouncement(_)
             | Message::ChannelUpdate(_)
-            | Message::AnnouncementSignatures(_)
             | Message::QueryShortChannelIds(_)
             | Message::ReplyShortChannelIdsEnd(_)
             | Message::GossipTimestampFilter(_) => {}
