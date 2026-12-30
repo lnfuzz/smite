@@ -25,11 +25,19 @@ pub trait Runner {
     /// Initialize the runner
     fn new() -> Self;
     /// Get the next fuzz input
-    fn get_fuzz_input(&self) -> Vec<u8>;
+    ///
+    /// # Errors
+    /// Returns an error if the input cannot be read.
+    fn get_fuzz_input(&self) -> std::io::Result<Vec<u8>>;
     /// Fail the last test case
     fn fail(&self, message: &str);
     /// Skip the last test case
     fn skip(&self);
+}
+
+fn read_input_file(path: &str) -> std::io::Result<Vec<u8>> {
+    log::info!("Reading input from {path:?}");
+    std::fs::read(path)
 }
 
 /// `LocalRunner` reads fuzz input from the `SMITE_INPUT` environment variable path
@@ -43,21 +51,18 @@ impl Runner for LocalRunner {
         Self
     }
 
-    fn get_fuzz_input(&self) -> Vec<u8> {
+    fn get_fuzz_input(&self) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
 
         create_startup_complete_marker();
 
         if let Ok(path) = std::env::var("SMITE_INPUT") {
-            log::info!("Reading input from {path:?}");
-            std::fs::read(&path).unwrap_or_default()
+            read_input_file(&path)
         } else {
             log::info!("Reading input from /dev/stdin");
             let mut buffer = Vec::new();
-            if let Err(e) = std::io::stdin().read_to_end(&mut buffer) {
-                log::error!("Failed to read from stdin: {e}");
-            }
-            buffer
+            std::io::stdin().read_to_end(&mut buffer)?;
+            Ok(buffer)
         }
     }
 
@@ -85,7 +90,7 @@ impl Runner for NyxRunner {
         Self { max_input_size }
     }
 
-    fn get_fuzz_input(&self) -> Vec<u8> {
+    fn get_fuzz_input(&self) -> std::io::Result<Vec<u8>> {
         create_startup_complete_marker();
 
         let mut data = vec![0u8; self.max_input_size];
@@ -94,7 +99,7 @@ impl Runner for NyxRunner {
         // bytes and return the actual length written.
         let len = unsafe { nyx_get_fuzz_input(data.as_mut_ptr(), data.len()) };
         data.truncate(len);
-        data
+        Ok(data)
     }
 
     fn fail(&self, message: &str) {
@@ -146,7 +151,7 @@ impl Runner for StdRunner {
         Self::Local(LocalRunner::new())
     }
 
-    fn get_fuzz_input(&self) -> Vec<u8> {
+    fn get_fuzz_input(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Self::Local(r) => r.get_fuzz_input(),
             #[cfg(feature = "nyx")]
@@ -167,6 +172,28 @@ impl Runner for StdRunner {
             Self::Local(r) => r.skip(),
             #[cfg(feature = "nyx")]
             Self::Nyx(r) => r.skip(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_input_file;
+
+    #[test]
+    fn unreadable_input_file_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir created");
+
+        // An empty file is a valid, empty input.
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, []).expect("empty input written");
+        let input = read_input_file(empty.to_str().expect("utf-8 path"));
+        assert_eq!(input.expect("empty input read"), Vec::<u8>::new());
+
+        // A missing file and a directory cannot be read, so they must not be
+        // mistaken for an empty input.
+        for path in [dir.path().join("missing"), dir.path().to_path_buf()] {
+            assert!(read_input_file(path.to_str().expect("utf-8 path")).is_err());
         }
     }
 }
