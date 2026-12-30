@@ -275,6 +275,21 @@ impl ChannelState {
         Ok(())
     }
 
+    /// Applies pending updates to the holder's commitment, advances its
+    /// commitment number, and sets `point` as its per-commitment point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pending update cannot be applied.
+    pub fn advance_holder_commitment(&mut self, point: PublicKey) -> Result<(), CommitmentError> {
+        let holder_side = self.holder.side;
+        self.commit_updates(holder_side)?;
+        self.commitments.advance_commitment_number(holder_side);
+        self.commitments
+            .update_per_commitment_point(holder_side, point);
+        Ok(())
+    }
+
     /// Signs the counterparty's current commitment and its non-dust HTLC
     /// outputs in commitment-output order.
     ///
