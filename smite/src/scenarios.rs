@@ -157,7 +157,13 @@ pub fn smite_run<S: Scenario>() -> std::process::ExitCode {
     disable_unread_logging();
 
     // In Nyx mode the snapshot is taken here and a new fuzz input is provided each reset.
-    let input = runner.get_fuzz_input();
+    let input = match runner.get_fuzz_input() {
+        Ok(input) => input,
+        Err(e) => {
+            log::error!("Failed to read fuzz input: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     match scenario.run(&input) {
         ScenarioResult::Ok => {}
