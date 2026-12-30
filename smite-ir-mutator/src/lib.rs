@@ -16,7 +16,7 @@
 //! - `AFL_FRAMESHIFT_DISABLE=1` -- disable AFL++'s `FrameShift` analysis that
 //!   bypasses our custom mutators. This was an AFL++ bug fixed upstream in
 //!   commit eddb2701b022351fb34b696ccf923bb856e9d953.
-//! - `SMITE_IR_GENERATORS=OpenChannel,FundingFlow` -- optional, enables only
+//! - `SMITE_GENERATOR_NAMES=OpenChannel,FundingFlow` -- optional, enables only
 //!   the generators with these [`AnyGenerator::name`]s.
 //!
 //! # Logging
@@ -216,7 +216,7 @@ fn warn_on_unset_afl_env() {
 /// # Panics
 ///
 /// Panics if `RUST_LOG` is set and `simple_logger` fails to initialize, or if
-/// `SMITE_IR_GENERATORS` names an unknown generator.
+/// `SMITE_GENERATOR_NAMES` names an unknown generator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn afl_custom_init(_afl: *const c_void, seed: c_uint) -> *mut c_void {
     #[cfg(not(test))]
@@ -225,16 +225,18 @@ pub unsafe extern "C" fn afl_custom_init(_afl: *const c_void, seed: c_uint) -> *
         simple_logger::init_with_env().expect("logger initializes");
     }
     let mut state = MutatorState::new(seed);
-    if let Some(names) = std::env::var_os("SMITE_IR_GENERATORS") {
+    if let Some(names) = std::env::var_os("SMITE_GENERATOR_NAMES") {
         state.generators = names
             .to_str()
-            .expect("SMITE_IR_GENERATORS is valid UTF-8")
+            .expect("SMITE_GENERATOR_NAMES is valid UTF-8")
             .split(',')
             .map(|name| {
                 *AnyGenerator::ALL
                     .iter()
                     .find(|g| g.name() == name)
-                    .unwrap_or_else(|| panic!("unknown generator {name:?} in SMITE_IR_GENERATORS"))
+                    .unwrap_or_else(|| {
+                        panic!("unknown generator {name:?} in SMITE_GENERATOR_NAMES")
+                    })
             })
             .collect();
     }

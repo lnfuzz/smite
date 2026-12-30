@@ -61,7 +61,7 @@ impl AnyGenerator {
         Self::FundingFlow(FundingFlowGenerator),
     ];
 
-    /// Name of this generator in `SMITE_IR_GENERATORS`.
+    /// Name of this generator in `SMITE_GENERATOR_NAMES`.
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
