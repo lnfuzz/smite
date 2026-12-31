@@ -35,7 +35,7 @@ impl ReproduceCommand {
     /// Returns `Ok(())` once the container has run to completion regardless of its
     /// exit status (the target's output, not the exit code, is the result), and
     /// an error only on an operational failure: unknown campaign, missing input,
-    /// missing image, or a Docker spawn error.
+    /// missing image, a Docker spawn error, or `docker run` itself failing.
     pub fn execute(args: &ReproduceArgs) -> Result<(), CliError> {
         let state = CampaignState::load_campaign(&args.campaign_id)?;
 
@@ -93,10 +93,14 @@ impl ReproduceCommand {
             state.image
         );
         let run_args = docker_run_args(&state.image, state.target, parent, basename);
-        Command::new("docker")
+        let status = Command::new("docker")
             .args(&run_args)
             .status()
             .map_err(|e| CliError::Msg(format!("failed to run docker: {e}")))?;
+        // 125-127 (or no code) means docker run itself failed, scenarios never exit with these.
+        if matches!(status.code(), Some(125..=127) | None) {
+            return Err(CliError::Msg(format!("docker run failed with {status}")));
+        }
         Ok(())
     }
 }
