@@ -17,6 +17,7 @@ use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, TEARDOWN_RPC_TIMEOUT, unix_rpc};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
+use crate::profile::Profile;
 
 /// Configuration for the LDK target.
 pub struct LdkConfig {
@@ -139,6 +140,12 @@ impl LdkTarget {
         rpc_socket: &Path,
         bitcoin_cli: &BitcoinCli,
     ) -> Result<(ManagedProcess, secp256k1::PublicKey), TargetError> {
+        if !Profile::load()?.target_config.is_empty() {
+            return Err(TargetError::StartFailed(
+                "ldk-node-wrapper does not support target_config".into(),
+            ));
+        }
+
         log::info!("Starting ldk-node-wrapper...");
 
         fs::create_dir_all(ldk_dir)?;

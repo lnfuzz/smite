@@ -7,5 +7,6 @@
 
 pub mod executor;
 mod message_log;
+mod profile;
 pub mod scenarios;
 pub mod targets;

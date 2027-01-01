@@ -18,6 +18,7 @@ use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log};
+use crate::profile::Profile;
 
 /// API password for Eclair's REST API.
 const API_PASSWORD: &str = "fuzzpass";
@@ -157,13 +158,15 @@ impl EclairTarget {
              eclair.bitcoind.rpcport={bitcoind_rpc_port}\n\
              eclair.bitcoind.wallet={ECLAIR_WALLET}\n\
              eclair.bitcoind.zmqblock=\"tcp://127.0.0.1:{zmq_block_port}\"\n\
-             eclair.bitcoind.zmqtx=\"tcp://127.0.0.1:{zmq_tx_port}\"\n",
+             eclair.bitcoind.zmqtx=\"tcp://127.0.0.1:{zmq_tx_port}\"\n\
+             {target_config}\n",
             eclair_p2p_port = config.eclair_p2p_port,
             eclair_api_port = config.eclair_api_port,
             api_password = API_PASSWORD,
             bitcoind_rpc_port = config.bitcoind_rpc_port,
             zmq_block_port = config.zmq_block_port,
             zmq_tx_port = config.zmq_tx_port,
+            target_config = Profile::load()?.target_config.join("\n"),
         );
         fs::write(eclair_dir.join("eclair.conf"), conf)?;
         Ok(())

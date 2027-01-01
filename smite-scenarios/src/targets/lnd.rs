@@ -15,6 +15,7 @@ use smite::rpc::{FUZZ_RPC_TIMEOUT, RpcError, SETUP_RPC_TIMEOUT, http_request};
 
 use super::bitcoind;
 use super::{Target, TargetError, TargetRpc, check_crash_log, debug_logs};
+use crate::profile::Profile;
 
 /// Configuration for the LND target.
 pub struct LndConfig {
@@ -178,6 +179,7 @@ impl LndTarget {
             .arg("--protocol.option-scid-alias")
             // LND only allows one pending channel per peer by default.
             .arg("--maxpendingchannels=10")
+            .args(Profile::load()?.target_config)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
